@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">LocalNode</string>
+    <string name="tagline">LM Studio &amp; Bionic Local API Client</string>
+    <string name="new_chat">New Chat</string>
+    <string name="servers_title">Local Servers</string>
+    <string name="parameters_title">Session Parameters</string>
+    <string name="message_placeholder">Send a prompt to your local model…</string>
+    <string name="empty_chat_title">Ready on Your Local Network</string>
+    <string name="empty_chat_subtitle">Connect directly to LM Studio, BionicGPT, or any OpenAI-compatible local endpoint with live SSE streaming and reasoning traces.</string>
+    <string name="action_send">Send message</string>
+    <string name="action_stop">Stop generation</string>
+    <string name="action_open_drawer">Open conversations drawer</string>
+    <string name="action_open_servers">Configure local servers</string>
+    <string name="action_open_parameters">Adjust inference parameters</string>
+    <string name="action_test_connection">Test &amp; Fetch Models</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied</string>
+    <string name="action_regenerate">Regenerate</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_add_server">Add Server</string>
+    <string name="action_save">Save Profile</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="thinking_process">Reasoning Trace</string>
+    <string name="status_online">Connected</string>
+    <string name="status_offline">Offline</string>
+    <string name="status_testing">Pinging…</string>
+    <string name="status_untested">Not tested</string>
+</resources>

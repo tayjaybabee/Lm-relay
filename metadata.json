@@ -1,0 +1,6 @@
+{
+  "name": "LocalNode",
+  "description": "Private Android chat client for local LM Studio and BionicGPT OpenAI-compatible server APIs with live SSE streaming, model discovery, and reasoning traces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
