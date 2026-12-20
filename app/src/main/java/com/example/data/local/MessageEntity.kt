@@ -28,5 +28,12 @@ data class MessageEntity(
     val tokensPerSecond: Float? = null,
     val totalTokens: Int? = null,
     val isError: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
-)
+    val createdAt: Long = System.currentTimeMillis(),
+    val imagePathsCsv: String = ""
+) {
+    val imagePaths: List<String>
+        get() = imagePathsCsv
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+}

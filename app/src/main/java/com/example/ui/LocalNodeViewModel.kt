@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.BackendType
@@ -8,10 +9,14 @@ import com.example.data.local.ConversationEntity
 import com.example.data.local.LocalNodeDatabase
 import com.example.data.local.MessageEntity
 import com.example.data.local.ServerProfileEntity
+import com.example.data.media.ImageAttachmentManager
+import com.example.data.media.ImageImportResult
+import com.example.data.media.PendingImageAttachment
 import com.example.data.remote.LocalLlmApiClient
 import com.example.data.remote.StreamEvent
 import com.example.data.repository.LocalNodeRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +53,8 @@ data class LocalNodeUiState(
     val streaming: StreamingMessageState = StreamingMessageState(),
     val testingProfileIds: Set<Long> = emptySet(),
     val draftInput: String = "",
+    val pendingAttachments: List<PendingImageAttachment> = emptyList(),
+    val isImportingImages: Boolean = false,
     val drawerSearchQuery: String = "",
     val showParametersSheet: Boolean = false,
     val showModelPicker: Boolean = false,
@@ -75,6 +82,8 @@ private data class SessionUiControls(
     val activeScreen: AppScreen = AppScreen.CHAT,
     val isDarkTheme: Boolean = true,
     val draftInput: String = "",
+    val pendingAttachments: List<PendingImageAttachment> = emptyList(),
+    val isImportingImages: Boolean = false,
     val drawerSearchQuery: String = "",
     val testingProfileIds: Set<Long> = emptySet(),
     val showParametersSheet: Boolean = false,
@@ -139,6 +148,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
             streaming = streaming,
             testingProfileIds = ctrl.testingProfileIds,
             draftInput = ctrl.draftInput,
+            pendingAttachments = ctrl.pendingAttachments,
+            isImportingImages = ctrl.isImportingImages,
             drawerSearchQuery = ctrl.drawerSearchQuery,
             showParametersSheet = ctrl.showParametersSheet,
             showModelPicker = ctrl.showModelPicker,
@@ -204,13 +215,82 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
         controls.update { it.copy(activeScreen = AppScreen.CHAT) }
     }
 
+    fun attachImages(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val currentCount = controls.value.pendingAttachments.size
+        val remainingSlots = (MAX_ATTACHMENTS - currentCount).coerceAtLeast(0)
+        if (remainingSlots == 0) {
+            showMessage("Maximum of $MAX_ATTACHMENTS images per message.")
+            return
+        }
+
+        val toImport = uris.take(remainingSlots)
+        val trimmedCount = uris.size - toImport.size
+
+        viewModelScope.launch {
+            controls.update { it.copy(isImportingImages = true) }
+            try {
+                val imported = mutableListOf<PendingImageAttachment>()
+                var failedCount = 0
+                var lastFailureReason: String? = null
+                for (uri in toImport) {
+                    when (val result = ImageAttachmentManager.importImageFromUri(getApplication(), uri)) {
+                        is ImageImportResult.Success -> imported.add(result.attachment)
+                        is ImageImportResult.Failure -> {
+                            failedCount++
+                            lastFailureReason = result.reason
+                        }
+                    }
+                }
+                if (imported.isNotEmpty()) {
+                    controls.update {
+                        it.copy(
+                            pendingAttachments = (it.pendingAttachments + imported).take(MAX_ATTACHMENTS)
+                        )
+                    }
+                }
+                when {
+                    failedCount > 0 && imported.isEmpty() ->
+                        showMessage(lastFailureReason ?: "Could not read the selected image.")
+                    failedCount > 0 ->
+                        showMessage("Attached ${imported.size} image(s); $failedCount failed.")
+                    trimmedCount > 0 ->
+                        showMessage("Attached up to $MAX_ATTACHMENTS images per message.")
+                }
+            } finally {
+                controls.update { it.copy(isImportingImages = false) }
+            }
+        }
+    }
+
+    fun removePendingAttachment(attachmentId: String) {
+        val removed = controls.value.pendingAttachments.find { it.id == attachmentId }
+        controls.update { ctrl ->
+            ctrl.copy(pendingAttachments = ctrl.pendingAttachments.filterNot { it.id == attachmentId })
+        }
+        if (removed != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                ImageAttachmentManager.deleteAttachmentFile(getApplication(), removed.filePath)
+            }
+        }
+    }
+
     fun deleteConversation(conversationId: Long) {
         viewModelScope.launch {
             if (selectedConversationId.value == conversationId) {
                 if (streamingState.value.isGenerating) stopGeneration()
                 selectedConversationId.value = null
             }
+            val existingMessages = repository.getMessagesSnapshot(conversationId)
+            val imagePaths = existingMessages.flatMap { it.imagePaths }
             repository.deleteConversation(conversationId)
+            if (imagePaths.isNotEmpty()) {
+                launch(Dispatchers.IO) {
+                    imagePaths.forEach { path ->
+                        ImageAttachmentManager.deleteAttachmentFile(getApplication(), path)
+                    }
+                }
+            }
             showMessage("Session deleted")
         }
     }
@@ -352,7 +432,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun sendPrompt(overrideText: String? = null) {
         val text = (overrideText ?: uiState.value.draftInput).trim()
-        if (text.isEmpty() || streamingState.value.isGenerating) return
+        val attachments = if (overrideText != null) emptyList() else uiState.value.pendingAttachments
+        if ((text.isEmpty() && attachments.isEmpty()) || streamingState.value.isGenerating) return
 
         val profile = uiState.value.activeProfile
         if (profile == null) {
@@ -361,14 +442,26 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        controls.update { it.copy(draftInput = "") }
+        if (overrideText == null) {
+            controls.update {
+                it.copy(
+                    draftInput = "",
+                    pendingAttachments = emptyList()
+                )
+            }
+        } else {
+            controls.update { it.copy(draftInput = "") }
+        }
+
+        val fallbackTitle = text.ifBlank {
+            if (attachments.size == 1) "Image Upload" else "${attachments.size} Images"
+        }.replace("\n", " ").take(48)
 
         viewModelScope.launch {
             val conversationId = selectedConversationId.value ?: run {
-                val autoTitle = text.replace("\n", " ").take(48)
                 val createdId = repository.createConversation(
                     profile = profile,
-                    title = autoTitle,
+                    title = fallbackTitle,
                     modelId = profile.defaultModel.ifBlank {
                         profile.cachedModels.firstOrNull().orEmpty()
                     }
@@ -381,14 +474,14 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
             val currentConv = uiState.value.currentConversation?.takeIf { it.id == conversationId }
                 ?: ConversationEntity(
                     id = conversationId,
-                    title = text.replace("\n", " ").take(48),
+                    title = fallbackTitle,
                     serverProfileId = profile.id,
                     modelId = profile.defaultModel
                 )
 
             if (existingMessages.isEmpty() && currentConv.title == "New Session") {
                 repository.updateConversation(
-                    currentConv.copy(title = text.replace("\n", " ").take(48))
+                    currentConv.copy(title = fallbackTitle)
                 )
             }
 
@@ -396,7 +489,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                 conversationId = conversationId,
                 role = "user",
                 content = text,
-                modelId = currentConv.modelId
+                modelId = currentConv.modelId,
+                imagePathsCsv = attachments.joinToString("\n") { it.filePath }
             )
             repository.insertMessage(userMsg)
 
@@ -561,5 +655,9 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+    }
+
+    companion object {
+        const val MAX_ATTACHMENTS = 4
     }
 }

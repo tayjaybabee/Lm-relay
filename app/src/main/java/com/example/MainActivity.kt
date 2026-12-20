@@ -74,6 +74,8 @@ private fun LocalNodeApp(
                         onDeleteConversation = { viewModel.deleteConversation(it) },
                         onSearchQueryChange = { viewModel.updateDrawerSearchQuery(it) },
                         onDraftChange = { viewModel.updateDraftInput(it) },
+                        onAttachImages = { viewModel.attachImages(it) },
+                        onRemoveAttachment = { viewModel.removePendingAttachment(it) },
                         onSendPrompt = { viewModel.sendPrompt(it) },
                         onStopGeneration = { viewModel.stopGeneration() },
                         onRegenerate = { viewModel.regenerateLastResponse() },

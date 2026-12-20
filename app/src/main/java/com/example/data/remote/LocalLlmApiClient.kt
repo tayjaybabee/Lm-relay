@@ -131,6 +131,7 @@ class InlineThinkParser {
 
 class LocalLlmApiClient {
     private val moshi: Moshi = Moshi.Builder()
+        .add(MessageContentPayload::class.java, MessageContentPayloadAdapter())
         .addLast(KotlinJsonAdapterFactory())
         .build()
 
@@ -139,10 +140,13 @@ class LocalLlmApiClient {
     private val chunkAdapter = moshi.adapter(ChatCompletionChunk::class.java)
     private val errorAdapter = moshi.adapter(ApiErrorEnvelope::class.java)
 
+    internal fun serializeChatRequest(request: ChatCompletionRequest): String =
+        requestAdapter.toJson(request)
+
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 

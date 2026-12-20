@@ -63,11 +63,14 @@ fun ChatMessageItem(
     isGenerating: Boolean,
     onRegenerate: () -> Unit,
     onOpenServers: () -> Unit,
+    onPreviewImage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (message.role == "user") {
         UserMessageBubble(
             content = message.content,
+            imagePaths = message.imagePaths,
+            onPreviewImage = onPreviewImage,
             modifier = modifier
         )
     } else {
@@ -117,6 +120,8 @@ fun StreamingAssistantMessageCard(
 @Composable
 private fun UserMessageBubble(
     content: String,
+    imagePaths: List<String>,
+    onPreviewImage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -139,12 +144,32 @@ private fun UserMessageBubble(
             ),
             modifier = Modifier.widthIn(max = 520.dp)
         ) {
-            Text(
-                text = content,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            )
+            Column(
+                modifier = Modifier.padding(
+                    horizontal = if (imagePaths.isNotEmpty()) 12.dp else 16.dp,
+                    vertical = 12.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (imagePaths.isNotEmpty()) {
+                    MessageImageGallery(
+                        imagePaths = imagePaths,
+                        onImageClick = onPreviewImage
+                    )
+                }
+                if (content.isNotBlank()) {
+                    Text(
+                        text = content,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = if (imagePaths.isNotEmpty()) {
+                            Modifier.padding(horizontal = 4.dp)
+                        } else {
+                            Modifier
+                        }
+                    )
+                }
+            }
         }
     }
 }

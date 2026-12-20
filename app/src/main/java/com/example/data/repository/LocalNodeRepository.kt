@@ -7,11 +7,16 @@ import com.example.data.local.MessageDao
 import com.example.data.local.MessageEntity
 import com.example.data.local.ServerProfileDao
 import com.example.data.local.ServerProfileEntity
+import com.example.data.media.ImageAttachmentManager
 import com.example.data.remote.ChatMessagePayload
 import com.example.data.remote.ConnectionDiagnosticResult
 import com.example.data.remote.LocalLlmApiClient
 import com.example.data.remote.StreamEvent
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 
 class LocalNodeRepository(
     private val serverProfileDao: ServerProfileDao,
@@ -153,26 +158,41 @@ class LocalNodeRepository(
         profile: ServerProfileEntity,
         conversation: ConversationEntity,
         historyMessages: List<MessageEntity>
-    ): Flow<StreamEvent> {
+    ): Flow<StreamEvent> = flow {
         val payloadMessages = buildList {
             if (conversation.systemPrompt.isNotBlank()) {
-                add(ChatMessagePayload(role = "system", content = conversation.systemPrompt.trim()))
+                add(ChatMessagePayload.text(role = "system", text = conversation.systemPrompt.trim()))
             }
             historyMessages
-                .filter { !it.isError && it.content.isNotBlank() }
+                .filter { !it.isError && (it.content.isNotBlank() || it.imagePaths.isNotEmpty()) }
                 .forEach { msg ->
-                    add(ChatMessagePayload(role = msg.role, content = msg.content))
+                    val dataUris = msg.imagePaths.mapNotNull { path ->
+                        ImageAttachmentManager.encodeFileToBase64DataUri(path)
+                    }
+                    if (dataUris.isNotEmpty()) {
+                        add(
+                            ChatMessagePayload.multimodal(
+                                role = msg.role,
+                                text = msg.content,
+                                imageDataUris = dataUris
+                            )
+                        )
+                    } else if (msg.content.isNotBlank()) {
+                        add(ChatMessagePayload.text(role = msg.role, text = msg.content))
+                    }
                 }
         }
 
         val activeModel = conversation.modelId.ifBlank { profile.defaultModel }
-        return apiClient.streamChatCompletion(
-            profile = profile,
-            modelId = activeModel,
-            messages = payloadMessages,
-            temperature = conversation.temperature,
-            topP = conversation.topP,
-            maxTokens = conversation.maxTokens
+        emitAll(
+            apiClient.streamChatCompletion(
+                profile = profile,
+                modelId = activeModel,
+                messages = payloadMessages,
+                temperature = conversation.temperature,
+                topP = conversation.topP,
+                maxTokens = conversation.maxTokens
+            )
         )
-    }
+    }.flowOn(Dispatchers.IO)
 }

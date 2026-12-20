@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -73,7 +79,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,6 +94,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -91,8 +102,12 @@ import com.example.R
 import com.example.data.local.BackendType
 import com.example.data.local.ConversationEntity
 import com.example.data.local.ServerProfileEntity
+import com.example.data.media.PendingImageAttachment
 import com.example.ui.LocalNodeUiState
+import com.example.ui.LocalNodeViewModel
 import com.example.ui.components.ChatMessageItem
+import com.example.ui.components.FullScreenImagePreviewDialog
+import com.example.ui.components.PendingImageAttachmentStrip
 import com.example.ui.components.StreamingAssistantMessageCard
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.RoseOffline
@@ -140,6 +155,8 @@ fun ChatScreen(
     onDeleteConversation: (Long) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onDraftChange: (String) -> Unit,
+    onAttachImages: (List<Uri>) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
     onSendPrompt: (String?) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerate: () -> Unit,
@@ -147,6 +164,23 @@ fun ChatScreen(
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(
+            maxItems = LocalNodeViewModel.MAX_ATTACHMENTS
+        ),
+        onResult = { uris ->
+            if (uris.isNotEmpty()) {
+                onAttachImages(uris)
+            }
+        }
+    )
+
+    val launchImagePicker: () -> Unit = {
+        photoPickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpandedLayout = maxWidth >= 840.dp
@@ -196,6 +230,8 @@ fun ChatScreen(
                     onOpenParameters = onOpenParameters,
                     onOpenModelPicker = onOpenModelPicker,
                     onDraftChange = onDraftChange,
+                    onPickImages = launchImagePicker,
+                    onRemoveAttachment = onRemoveAttachment,
                     onSendPrompt = onSendPrompt,
                     onStopGeneration = onStopGeneration,
                     onRegenerate = onRegenerate,
@@ -223,6 +259,8 @@ fun ChatScreen(
                     onOpenParameters = onOpenParameters,
                     onOpenModelPicker = onOpenModelPicker,
                     onDraftChange = onDraftChange,
+                    onPickImages = launchImagePicker,
+                    onRemoveAttachment = onRemoveAttachment,
                     onSendPrompt = onSendPrompt,
                     onStopGeneration = onStopGeneration,
                     onRegenerate = onRegenerate,
@@ -244,6 +282,8 @@ private fun ChatScaffoldBody(
     onOpenParameters: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onDraftChange: (String) -> Unit,
+    onPickImages: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
     onSendPrompt: (String?) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerate: () -> Unit,
@@ -253,6 +293,7 @@ private fun ChatScaffoldBody(
     val backendType = activeProfile?.parsedBackendType ?: BackendType.LM_STUDIO
     val isTestingActive = activeProfile != null && uiState.testingProfileIds.contains(activeProfile.id)
     val listState = rememberLazyListState()
+    var previewImagePath by remember { mutableStateOf<String?>(null) }
 
     val glowPrimary = MaterialTheme.colorScheme.primary.copy(alpha = if (uiState.isDarkTheme) 0.11f else 0.08f)
     val glowSecondary = MaterialTheme.colorScheme.secondary.copy(alpha = if (uiState.isDarkTheme) 0.08f else 0.06f)
@@ -381,7 +422,8 @@ private fun ChatScaffoldBody(
                                 isLastAssistantMessage = index == lastAssistantIndex,
                                 isGenerating = uiState.streaming.isGenerating,
                                 onRegenerate = onRegenerate,
-                                onOpenServers = onOpenServers
+                                onOpenServers = onOpenServers,
+                                onPreviewImage = { path -> previewImagePath = path }
                             )
                         }
 
@@ -408,10 +450,15 @@ private fun ChatScaffoldBody(
             ) {
                 PromptComposerDock(
                     draft = uiState.draftInput,
+                    pendingAttachments = uiState.pendingAttachments,
+                    isImportingImages = uiState.isImportingImages,
                     isGenerating = uiState.streaming.isGenerating,
                     backendName = backendType.displayName,
                     isStreamingEnabled = activeProfile?.isStreamingEnabled ?: true,
                     onDraftChange = onDraftChange,
+                    onPickImages = onPickImages,
+                    onRemoveAttachment = onRemoveAttachment,
+                    onPreviewImage = { path -> previewImagePath = path },
                     onSend = { onSendPrompt(null) },
                     onStop = onStopGeneration,
                     modifier = Modifier
@@ -421,6 +468,13 @@ private fun ChatScaffoldBody(
                 )
             }
         }
+    }
+
+    previewImagePath?.let { path ->
+        FullScreenImagePreviewDialog(
+            imagePath = path,
+            onDismiss = { previewImagePath = null }
+        )
     }
 }
 
@@ -748,113 +802,188 @@ private fun EmptyChatDashboard(
 @Composable
 private fun PromptComposerDock(
     draft: String,
+    pendingAttachments: List<PendingImageAttachment>,
+    isImportingImages: Boolean,
     isGenerating: Boolean,
     backendName: String,
     isStreamingEnabled: Boolean,
     onDraftChange: (String) -> Unit,
+    onPickImages: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onPreviewImage: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val hasAttachments = pendingAttachments.isNotEmpty()
+    val canAttachMore = !isGenerating &&
+        !isImportingImages &&
+        pendingAttachments.size < LocalNodeViewModel.MAX_ATTACHMENTS
+
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(
             width = 1.dp,
-            color = if (isGenerating) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
+            color = when {
+                isGenerating -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                hasAttachments -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant
             }
         ),
         shadowElevation = 4.dp,
         modifier = modifier
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = onDraftChange,
-                placeholder = {
-                    Text(
-                        text = "Message $backendName (${if (isStreamingEnabled) "SSE" else "JSON"})…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                },
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                minLines = 1,
-                maxLines = 5,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Color.Transparent,
-                    unfocusedBorderColor = Color.Transparent,
-                    focusedContainerColor = Color.Transparent,
-                    unfocusedContainerColor = Color.Transparent
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("prompt_input")
+        Column(modifier = Modifier.fillMaxWidth()) {
+            PendingImageAttachmentStrip(
+                attachments = pendingAttachments,
+                isImporting = isImportingImages,
+                onRemoveAttachment = onRemoveAttachment,
+                onPreviewImage = onPreviewImage
             )
 
-            if (isGenerating) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 IconButton(
-                    onClick = onStop,
+                    onClick = onPickImages,
+                    enabled = canAttachMore,
                     modifier = Modifier
                         .padding(bottom = 4.dp)
-                        .testTag("stop_generation_button")
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.errorContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = "Stop generation",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            } else {
-                val canSend = draft.isNotBlank()
-                IconButton(
-                    onClick = onSend,
-                    enabled = canSend,
-                    modifier = Modifier
-                        .padding(bottom = 4.dp)
-                        .testTag("send_prompt_button")
+                        .testTag("upload_image_button")
                 ) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(CircleShape)
                             .background(
-                                if (canSend) {
-                                    MaterialTheme.colorScheme.primary
+                                if (hasAttachments) {
+                                    MaterialTheme.colorScheme.primaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.surfaceContainerHighest
                                 }
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (hasAttachments) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = CircleShape
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "Send message",
-                            tint = if (canSend) {
-                                MaterialTheme.colorScheme.onPrimary
+                        if (isImportingImages) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.AddPhotoAlternate,
+                                contentDescription = stringResource(R.string.action_upload_image),
+                                tint = if (hasAttachments) {
+                                    MaterialTheme.colorScheme.primary
+                                } else if (canAttachMore) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                },
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = onDraftChange,
+                    placeholder = {
+                        Text(
+                            text = if (hasAttachments) {
+                                stringResource(R.string.image_prompt_placeholder)
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                "Message $backendName (${if (isStreamingEnabled) "SSE" else "JSON"})…"
                             },
-                            modifier = Modifier.size(19.dp)
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    },
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    minLines = 1,
+                    maxLines = 5,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.Transparent,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("prompt_input")
+                )
+
+                if (isGenerating) {
+                    IconButton(
+                        onClick = onStop,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .testTag("stop_generation_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.errorContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "Stop generation",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                } else {
+                    val canSend = (draft.isNotBlank() || hasAttachments) && !isImportingImages
+                    IconButton(
+                        onClick = onSend,
+                        enabled = canSend,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .testTag("send_prompt_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (canSend) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHighest
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = "Send message",
+                                tint = if (canSend) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                     }
                 }
             }
