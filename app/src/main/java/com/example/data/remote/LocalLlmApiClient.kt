@@ -494,7 +494,7 @@ class LocalLlmApiClient {
                 }
             }
             is SocketTimeoutException ->
-                "Timed out connecting to $baseUrl. Check firewall rules or increase timeout for large models."
+                "Timed out connecting to $baseUrl. Check firewall rules, increase timeout, or confirm Local Network (Nearby devices) permission is granted on Android 17+."
             is UnknownHostException ->
                 "Host not found for $baseUrl. Verify the IP address or local hostname."
             else -> error.localizedMessage ?: "Network error while contacting $baseUrl."

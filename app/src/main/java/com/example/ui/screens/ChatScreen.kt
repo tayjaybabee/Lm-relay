@@ -107,6 +107,7 @@ import com.example.ui.LocalNodeUiState
 import com.example.ui.LocalNodeViewModel
 import com.example.ui.components.ChatMessageItem
 import com.example.ui.components.FullScreenImagePreviewDialog
+import com.example.ui.components.LocalNetworkPermissionBanner
 import com.example.ui.components.PendingImageAttachmentStrip
 import com.example.ui.components.StreamingAssistantMessageCard
 import com.example.ui.theme.EmeraldOnline
@@ -146,6 +147,9 @@ private val QUICK_PROMPTS = listOf(
 fun ChatScreen(
     uiState: LocalNodeUiState,
     snackbarHostState: SnackbarHostState,
+    showLocalNetworkPermissionBanner: Boolean = false,
+    onRequestLocalNetworkPermission: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
     onOpenServers: () -> Unit,
     onOpenParameters: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -224,6 +228,9 @@ fun ChatScreen(
                 ChatScaffoldBody(
                     uiState = uiState,
                     snackbarHostState = snackbarHostState,
+                    showLocalNetworkPermissionBanner = showLocalNetworkPermissionBanner,
+                    onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                    onOpenAppSettings = onOpenAppSettings,
                     showDrawerToggle = false,
                     onOpenDrawer = {},
                     onOpenServers = onOpenServers,
@@ -253,6 +260,9 @@ fun ChatScreen(
                 ChatScaffoldBody(
                     uiState = uiState,
                     snackbarHostState = snackbarHostState,
+                    showLocalNetworkPermissionBanner = showLocalNetworkPermissionBanner,
+                    onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                    onOpenAppSettings = onOpenAppSettings,
                     showDrawerToggle = true,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onOpenServers = onOpenServers,
@@ -276,6 +286,9 @@ fun ChatScreen(
 private fun ChatScaffoldBody(
     uiState: LocalNodeUiState,
     snackbarHostState: SnackbarHostState,
+    showLocalNetworkPermissionBanner: Boolean,
+    onRequestLocalNetworkPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     showDrawerToggle: Boolean,
     onOpenDrawer: () -> Unit,
     onOpenServers: () -> Unit,
@@ -384,6 +397,21 @@ private fun ChatScaffoldBody(
                 .padding(top = innerPadding.calculateTopPadding())
                 .imePadding()
         ) {
+            if (showLocalNetworkPermissionBanner) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LocalNetworkPermissionBanner(
+                        onRequestPermission = onRequestLocalNetworkPermission,
+                        onOpenSettings = onOpenAppSettings,
+                        modifier = Modifier.widthIn(max = 780.dp)
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)

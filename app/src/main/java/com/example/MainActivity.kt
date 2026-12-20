@@ -3,20 +3,30 @@ package com.example
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.AppScreen
 import com.example.ui.LocalNodeViewModel
 import com.example.ui.components.ModelPickerDialog
 import com.example.ui.components.SessionParametersBottomSheet
+import com.example.ui.permissions.LocalNetworkPermissionHelper
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ServersScreen
 import com.example.ui.theme.LocalNodeTheme
@@ -44,8 +54,70 @@ class MainActivity : ComponentActivity() {
 private fun LocalNodeApp(
     viewModel: LocalNodeViewModel = viewModel()
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    var hasLocalNetworkPermission by remember {
+        mutableStateOf(LocalNetworkPermissionHelper.hasPermission(context))
+    }
+    var pendingLocalNetworkAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val isGrantedNow = granted || LocalNetworkPermissionHelper.hasPermission(context)
+        hasLocalNetworkPermission = isGrantedNow
+        val queuedAction = pendingLocalNetworkAction
+        pendingLocalNetworkAction = null
+        if (isGrantedNow) {
+            if (queuedAction != null) {
+                queuedAction()
+            } else {
+                viewModel.showMessage(context.getString(R.string.local_network_permission_granted))
+            }
+        } else {
+            viewModel.showMessage(context.getString(R.string.local_network_permission_denied))
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasLocalNetworkPermission = LocalNetworkPermissionHelper.hasPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (LocalNetworkPermissionHelper.isPermissionRequired() && !hasLocalNetworkPermission) {
+            localNetworkPermissionLauncher.launch(LocalNetworkPermissionHelper.permissionName)
+        }
+    }
+
+    val runWithLocalNetworkPermission: (() -> Unit) -> Unit = { action ->
+        if (LocalNetworkPermissionHelper.hasPermission(context)) {
+            hasLocalNetworkPermission = true
+            action()
+        } else {
+            pendingLocalNetworkAction = action
+            localNetworkPermissionLauncher.launch(LocalNetworkPermissionHelper.permissionName)
+        }
+    }
+
+    val showLocalNetworkBanner =
+        LocalNetworkPermissionHelper.isPermissionRequired() && !hasLocalNetworkPermission
+    val requestLocalNetworkPermission: () -> Unit = {
+        localNetworkPermissionLauncher.launch(LocalNetworkPermissionHelper.permissionName)
+    }
+    val openAppSettings: () -> Unit = {
+        LocalNetworkPermissionHelper.openAppSettings(context)
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
@@ -65,6 +137,9 @@ private fun LocalNodeApp(
                     ChatScreen(
                         uiState = uiState,
                         snackbarHostState = snackbarHostState,
+                        showLocalNetworkPermissionBanner = showLocalNetworkBanner,
+                        onRequestLocalNetworkPermission = requestLocalNetworkPermission,
+                        onOpenAppSettings = openAppSettings,
                         onOpenServers = { viewModel.navigateTo(AppScreen.SERVERS) },
                         onOpenParameters = { viewModel.setParametersSheetVisible(true) },
                         onOpenModelPicker = { viewModel.setModelPickerVisible(true) },
@@ -76,11 +151,17 @@ private fun LocalNodeApp(
                         onDraftChange = { viewModel.updateDraftInput(it) },
                         onAttachImages = { viewModel.attachImages(it) },
                         onRemoveAttachment = { viewModel.removePendingAttachment(it) },
-                        onSendPrompt = { viewModel.sendPrompt(it) },
+                        onSendPrompt = { prompt ->
+                            runWithLocalNetworkPermission { viewModel.sendPrompt(prompt) }
+                        },
                         onStopGeneration = { viewModel.stopGeneration() },
-                        onRegenerate = { viewModel.regenerateLastResponse() },
+                        onRegenerate = {
+                            runWithLocalNetworkPermission { viewModel.regenerateLastResponse() }
+                        },
                         onPingActiveServer = {
-                            uiState.activeProfile?.let { viewModel.testServerConnection(it) }
+                            uiState.activeProfile?.let { profile ->
+                                runWithLocalNetworkPermission { viewModel.testServerConnection(profile) }
+                            }
                         }
                     )
                 }
@@ -90,9 +171,16 @@ private fun LocalNodeApp(
                         profiles = uiState.profiles,
                         testingProfileIds = uiState.testingProfileIds,
                         snackbarHostState = snackbarHostState,
+                        showLocalNetworkPermissionBanner = showLocalNetworkBanner,
+                        onRequestLocalNetworkPermission = requestLocalNetworkPermission,
+                        onOpenAppSettings = openAppSettings,
                         onBack = { viewModel.navigateTo(AppScreen.CHAT) },
-                        onActivateProfile = { viewModel.activateServerProfile(it) },
-                        onTestConnection = { viewModel.testServerConnection(it) },
+                        onActivateProfile = { profile ->
+                            runWithLocalNetworkPermission { viewModel.activateServerProfile(profile) }
+                        },
+                        onTestConnection = { profile ->
+                            runWithLocalNetworkPermission { viewModel.testServerConnection(profile) }
+                        },
                         onSelectModelOnProfile = { profile, model ->
                             viewModel.saveServerProfile(
                                 existingId = profile.id,
@@ -143,7 +231,9 @@ private fun LocalNodeApp(
                 discoveredModels = activeProfile?.cachedModels.orEmpty(),
                 isRefreshing = activeProfile != null && uiState.testingProfileIds.contains(activeProfile.id),
                 onRefreshModels = {
-                    activeProfile?.let { viewModel.testServerConnection(it) }
+                    activeProfile?.let { profile ->
+                        runWithLocalNetworkPermission { viewModel.testServerConnection(profile) }
+                    }
                 },
                 onSelectModel = { viewModel.selectModel(it) },
                 onDismiss = { viewModel.setModelPickerVisible(false) }

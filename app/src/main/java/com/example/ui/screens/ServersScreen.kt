@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.BackendType
 import com.example.data.local.ServerProfileEntity
+import com.example.ui.components.LocalNetworkPermissionBanner
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.RoseOffline
 import kotlin.math.roundToInt
@@ -88,6 +89,9 @@ fun ServersScreen(
     profiles: List<ServerProfileEntity>,
     testingProfileIds: Set<Long>,
     snackbarHostState: SnackbarHostState,
+    showLocalNetworkPermissionBanner: Boolean = false,
+    onRequestLocalNetworkPermission: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
     onBack: () -> Unit,
     onActivateProfile: (ServerProfileEntity) -> Unit,
     onTestConnection: (ServerProfileEntity) -> Unit,
@@ -174,6 +178,15 @@ fun ServersScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (showLocalNetworkPermissionBanner) {
+                    item(key = "local_network_permission_banner") {
+                        LocalNetworkPermissionBanner(
+                            onRequestPermission = onRequestLocalNetworkPermission,
+                            onOpenSettings = onOpenAppSettings
+                        )
+                    }
+                }
+
                 item {
                     NetworkTipsBanner()
                 }

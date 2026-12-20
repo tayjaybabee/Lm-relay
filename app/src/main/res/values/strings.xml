@@ -32,4 +32,10 @@
     <string name="image_prompt_placeholder">Ask about your attached image…</string>
     <string name="attachments_ready">%1$d/%2$d images ready for vision request</string>
     <string name="importing_images">Preparing image…</string>
+    <string name="local_network_permission_title">Local Network Access Required</string>
+    <string name="local_network_permission_body">Android 17+ requires Local Network permission to reach LM Studio, BionicGPT, or other servers on your Wi-Fi.</string>
+    <string name="action_allow_local_network">Allow Access</string>
+    <string name="action_open_settings">Settings</string>
+    <string name="local_network_permission_denied">Local network permission is needed to connect to LAN servers. Allow Nearby devices in App Settings.</string>
+    <string name="local_network_permission_granted">Local network access granted.</string>
 </resources>
