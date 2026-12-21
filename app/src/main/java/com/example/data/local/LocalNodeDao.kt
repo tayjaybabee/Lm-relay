@@ -86,3 +86,57 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun clearConversationMessages(conversationId: Long)
 }
+
+@Dao
+interface SystemPromptDao {
+    @Query("SELECT * FROM system_prompts ORDER BY isGlobalDefault DESC, name COLLATE NOCASE ASC")
+    fun observeAllPrompts(): Flow<List<SystemPromptEntity>>
+
+    @Query("SELECT * FROM system_prompts WHERE isGlobalDefault = 1 LIMIT 1")
+    suspend fun getGlobalDefaultPrompt(): SystemPromptEntity?
+
+    @Query("SELECT * FROM system_prompts WHERE id = :id LIMIT 1")
+    suspend fun getPromptById(id: Long): SystemPromptEntity?
+
+    @Query("SELECT COUNT(*) FROM system_prompts")
+    suspend fun countPrompts(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPrompt(prompt: SystemPromptEntity): Long
+
+    @Update
+    suspend fun updatePrompt(prompt: SystemPromptEntity)
+
+    @Delete
+    suspend fun deletePrompt(prompt: SystemPromptEntity)
+
+    @Query("UPDATE system_prompts SET isGlobalDefault = 0")
+    suspend fun clearGlobalDefaultFlags()
+
+    @Query("UPDATE system_prompts SET isGlobalDefault = 1, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setGlobalDefaultById(id: Long, updatedAt: Long = System.currentTimeMillis())
+
+    @Transaction
+    suspend fun setGlobalDefault(id: Long) {
+        clearGlobalDefaultFlags()
+        setGlobalDefaultById(id)
+    }
+}
+
+@Dao
+interface ModelProfileDao {
+    @Query("SELECT * FROM model_profiles ORDER BY serverProfileId ASC, modelId COLLATE NOCASE ASC")
+    fun observeAllModelProfiles(): Flow<List<ModelProfileEntity>>
+
+    @Query("SELECT * FROM model_profiles WHERE serverProfileId = :serverProfileId AND modelId = :modelId LIMIT 1")
+    suspend fun getModelProfile(serverProfileId: Long, modelId: String): ModelProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertModelProfile(profile: ModelProfileEntity): Long
+
+    @Query("DELETE FROM model_profiles WHERE id = :id")
+    suspend fun deleteModelProfileById(id: Long)
+
+    @Query("DELETE FROM model_profiles WHERE serverProfileId = :serverProfileId AND modelId = :modelId")
+    suspend fun deleteModelProfile(serverProfileId: Long, modelId: String)
+}

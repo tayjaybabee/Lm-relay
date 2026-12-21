@@ -25,7 +25,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.AppScreen
 import com.example.ui.LocalNodeViewModel
 import com.example.ui.components.ModelPickerDialog
+import com.example.ui.components.ModelProfileEditorDialog
 import com.example.ui.components.SessionParametersBottomSheet
+import com.example.ui.components.SystemPromptsManagerDialog
 import com.example.ui.permissions.LocalNetworkPermissionHelper
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ServersScreen
@@ -169,11 +171,16 @@ private fun LocalNodeApp(
                 AppScreen.SERVERS -> {
                     ServersScreen(
                         profiles = uiState.profiles,
+                        modelProfiles = uiState.modelProfiles,
                         testingProfileIds = uiState.testingProfileIds,
                         snackbarHostState = snackbarHostState,
                         showLocalNetworkPermissionBanner = showLocalNetworkBanner,
                         onRequestLocalNetworkPermission = requestLocalNetworkPermission,
                         onOpenAppSettings = openAppSettings,
+                        onOpenSystemPrompts = { viewModel.setSystemPromptsDialogVisible(true) },
+                        onEditModelProfile = { serverId, modelId ->
+                            viewModel.openModelProfileEditor(serverId, modelId)
+                        },
                         onBack = { viewModel.navigateTo(AppScreen.CHAT) },
                         onActivateProfile = { profile ->
                             runWithLocalNetworkPermission { viewModel.activateServerProfile(profile) }
@@ -214,8 +221,26 @@ private fun LocalNodeApp(
         }
 
         if (uiState.showParametersSheet) {
+            val activeProfile = uiState.activeProfile
+            val (effectivePrompt, effectiveLabel) = uiState.resolveEffectivePromptLabel(
+                serverProfileId = activeProfile?.id,
+                modelId = uiState.activeModelId
+            )
             SessionParametersBottomSheet(
                 conversation = uiState.currentConversation,
+                activeNodeName = activeProfile?.name ?: "Local Node",
+                activeModelId = uiState.activeModelId,
+                activeModelProfile = uiState.activeModelProfile,
+                effectiveDefaultPrompt = effectivePrompt,
+                effectiveDefaultLabel = effectiveLabel,
+                systemPrompts = uiState.systemPrompts,
+                onManagePrompts = { viewModel.setSystemPromptsDialogVisible(true) },
+                onSaveNamedPrompt = { name, content, isGlobal ->
+                    viewModel.saveSystemPrompt(0L, name, content, isGlobal)
+                },
+                onSaveAsModelProfile = { prompt, promptId, temp, topP, maxTokens ->
+                    viewModel.saveSessionAsModelProfile(prompt, promptId, temp, topP, maxTokens)
+                },
                 onDismiss = { viewModel.setParametersSheetVisible(false) },
                 onSave = { systemPrompt, temperature, topP, maxTokens ->
                     viewModel.updateSessionParameters(systemPrompt, temperature, topP, maxTokens)
@@ -225,18 +250,72 @@ private fun LocalNodeApp(
 
         if (uiState.showModelPicker) {
             val activeProfile = uiState.activeProfile
+            val savedModelIds = if (activeProfile != null) {
+                uiState.modelProfiles
+                    .filter { it.serverProfileId == activeProfile.id }
+                    .map { it.modelId }
+                    .toSet()
+            } else emptySet()
             ModelPickerDialog(
                 serverName = activeProfile?.name ?: "Local Server",
                 currentModel = uiState.activeModelId,
                 discoveredModels = activeProfile?.cachedModels.orEmpty(),
+                savedModelIds = savedModelIds,
                 isRefreshing = activeProfile != null && uiState.testingProfileIds.contains(activeProfile.id),
                 onRefreshModels = {
                     activeProfile?.let { profile ->
                         runWithLocalNetworkPermission { viewModel.testServerConnection(profile) }
                     }
                 },
+                onConfigureModelProfile = { modelId ->
+                    activeProfile?.let { profile ->
+                        viewModel.openModelProfileEditor(profile.id, modelId)
+                    }
+                },
                 onSelectModel = { viewModel.selectModel(it) },
                 onDismiss = { viewModel.setModelPickerVisible(false) }
+            )
+        }
+
+        if (uiState.showSystemPromptsDialog) {
+            SystemPromptsManagerDialog(
+                prompts = uiState.systemPrompts,
+                onSavePrompt = { id, name, content, isGlobal ->
+                    viewModel.saveSystemPrompt(id, name, content, isGlobal)
+                },
+                onSetGlobalDefault = { viewModel.setGlobalDefaultSystemPrompt(it) },
+                onDeletePrompt = { viewModel.deleteSystemPrompt(it) },
+                onApplyToSession = if (uiState.activeScreen == AppScreen.CHAT) {
+                    { viewModel.applySystemPromptToSession(it) }
+                } else null,
+                onDismiss = { viewModel.setSystemPromptsDialogVisible(false) }
+            )
+        }
+
+        uiState.editingModelProfileTarget?.let { (serverProfileId, modelId) ->
+            val server = uiState.profiles.firstOrNull { it.id == serverProfileId }
+            val existing = uiState.getModelProfile(serverProfileId, modelId)
+            ModelProfileEditorDialog(
+                serverName = server?.name ?: "Local Node",
+                modelId = modelId,
+                existingProfile = existing,
+                systemPrompts = uiState.systemPrompts,
+                onSave = { promptId, customPrompt, temp, topP, maxTokens ->
+                    viewModel.saveModelProfile(
+                        serverProfileId = serverProfileId,
+                        modelId = modelId,
+                        systemPromptId = promptId,
+                        customSystemPrompt = customPrompt,
+                        temperature = temp,
+                        topP = topP,
+                        maxTokens = maxTokens
+                    )
+                },
+                onDelete = existing?.let { mp ->
+                    { viewModel.deleteModelProfile(mp) }
+                },
+                onManagePrompts = { viewModel.setSystemPromptsDialogVisible(true) },
+                onDismiss = { viewModel.closeModelProfileEditor() }
             )
         }
     }

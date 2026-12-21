@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -19,9 +18,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -32,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -51,51 +54,54 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ConversationEntity
+import com.example.data.local.ModelProfileEntity
+import com.example.data.local.SystemPromptEntity
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private data class SystemPromptPreset(val label: String, val prompt: String)
-
-private val SYSTEM_PRESETS = listOf(
-    SystemPromptPreset(
-        label = "Default",
-        prompt = ConversationEntity.DEFAULT_SYSTEM_PROMPT
-    ),
-    SystemPromptPreset(
-        label = "Code Architect",
-        prompt = "You are a senior systems and software architect. Provide clean, idiomatic code with concise explanations and edge-case notes."
-    ),
-    SystemPromptPreset(
-        label = "Bionic Analyst",
-        prompt = "You are a private enterprise analyst connected to a local BionicGPT instance. Synthesize technical answers clearly using structured headings and bullet points."
-    ),
-    SystemPromptPreset(
-        label = "Raw / None",
-        prompt = ""
-    )
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionParametersBottomSheet(
     conversation: ConversationEntity?,
+    activeNodeName: String,
+    activeModelId: String,
+    activeModelProfile: ModelProfileEntity?,
+    effectiveDefaultPrompt: String,
+    effectiveDefaultLabel: String,
+    systemPrompts: List<SystemPromptEntity>,
+    onManagePrompts: () -> Unit,
+    onSaveNamedPrompt: (name: String, content: String, setAsGlobalDefault: Boolean) -> Unit,
+    onSaveAsModelProfile: (
+        systemPrompt: String,
+        selectedPromptId: Long?,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int
+    ) -> Unit,
     onDismiss: () -> Unit,
     onSave: (systemPrompt: String, temperature: Float, topP: Float, maxTokens: Int) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var systemPrompt by remember(conversation?.id) {
-        mutableStateOf(conversation?.systemPrompt ?: ConversationEntity.DEFAULT_SYSTEM_PROMPT)
+    var systemPrompt by remember(conversation?.id, activeModelId) {
+        mutableStateOf(conversation?.systemPrompt ?: effectiveDefaultPrompt)
     }
-    var temperature by remember(conversation?.id) {
-        mutableFloatStateOf(conversation?.temperature ?: 0.7f)
+    var selectedPromptId by remember(conversation?.id, activeModelId) {
+        val matching = systemPrompts.firstOrNull {
+            it.content.trim() == (conversation?.systemPrompt ?: effectiveDefaultPrompt).trim()
+        }
+        mutableStateOf(matching?.id ?: activeModelProfile?.systemPromptId)
     }
-    var topP by remember(conversation?.id) {
-        mutableFloatStateOf(conversation?.topP ?: 0.95f)
+    var temperature by remember(conversation?.id, activeModelId) {
+        mutableFloatStateOf(conversation?.temperature ?: activeModelProfile?.temperature ?: 0.7f)
     }
-    var maxTokens by remember(conversation?.id) {
-        mutableIntStateOf(conversation?.maxTokens ?: 2048)
+    var topP by remember(conversation?.id, activeModelId) {
+        mutableFloatStateOf(conversation?.topP ?: activeModelProfile?.topP ?: 0.95f)
     }
+    var maxTokens by remember(conversation?.id, activeModelId) {
+        mutableIntStateOf(conversation?.maxTokens ?: activeModelProfile?.maxTokens ?: 2048)
+    }
+    var showSaveNamedDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -120,44 +126,113 @@ fun SessionParametersBottomSheet(
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Session Parameters",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Sent directly in each /v1/chat/completions payload",
+                        text = if (activeModelId.isNotBlank()) {
+                            "$activeModelId · $activeNodeName"
+                        } else {
+                            "Sent directly in each /v1/chat/completions payload"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            // System prompt presets
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Active default hint badge
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Text(
-                    text = "System Prompt Presets",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    text = "Active default: $effectiveDefaultLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 )
+            }
+
+            // System prompt presets (backed by encrypted Room table)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    SYSTEM_PRESETS.forEach { preset ->
-                        FilterChip(
-                            selected = systemPrompt.trim() == preset.prompt.trim(),
-                            onClick = { systemPrompt = preset.prompt },
-                            label = { Text(preset.label) }
-                        )
+                    Text(
+                        text = "Named System Prompts",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { showSaveNamedDialog = true },
+                            modifier = Modifier.testTag("quick_save_prompt_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BookmarkAdd,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save")
+                        }
+                        TextButton(
+                            onClick = onManagePrompts,
+                            modifier = Modifier.testTag("manage_prompts_button")
+                        ) {
+                            Text("Manage")
+                        }
+                    }
+                }
+                if (systemPrompts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        systemPrompts.forEach { prompt ->
+                            val isSelected = selectedPromptId == prompt.id ||
+                                (selectedPromptId == null && systemPrompt.trim() == prompt.content.trim())
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    systemPrompt = prompt.content
+                                    selectedPromptId = prompt.id
+                                },
+                                leadingIcon = if (prompt.isGlobalDefault) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Star,
+                                            contentDescription = "Global default",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                } else null,
+                                label = { Text(prompt.name) },
+                                modifier = Modifier.testTag("session_prompt_chip_${prompt.id}")
+                            )
+                        }
                     }
                 }
                 OutlinedTextField(
                     value = systemPrompt,
-                    onValueChange = { systemPrompt = it },
+                    onValueChange = {
+                        systemPrompt = it
+                        selectedPromptId = systemPrompts.firstOrNull { p ->
+                            p.content.trim() == it.trim()
+                        }?.id
+                    },
                     label = { Text("System Prompt") },
                     placeholder = { Text("Optional instruction sent as role=system") },
                     minLines = 3,
@@ -195,6 +270,39 @@ fun SessionParametersBottomSheet(
                 onValueChange = { maxTokens = ((it / 256f).roundToInt() * 256).coerceIn(256, 8192) }
             )
 
+            if (activeModelId.isNotBlank()) {
+                OutlinedButton(
+                    onClick = {
+                        onSaveAsModelProfile(
+                            systemPrompt,
+                            selectedPromptId,
+                            temperature,
+                            topP,
+                            maxTokens
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("save_as_model_profile_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Save,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (activeModelProfile != null) {
+                            "Update Profile for $activeModelId"
+                        } else {
+                            "Save as Default for $activeModelId"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -212,6 +320,19 @@ fun SessionParametersBottomSheet(
                 }
             }
         }
+    }
+
+    if (showSaveNamedDialog) {
+        SystemPromptEditorDialog(
+            initialPrompt = null,
+            prefillContent = systemPrompt,
+            onDismiss = { showSaveNamedDialog = false },
+            onSave = { name, content, isGlobal ->
+                onSaveNamedPrompt(name, content, isGlobal)
+                systemPrompt = content
+                showSaveNamedDialog = false
+            }
+        )
     }
 }
 
@@ -260,8 +381,10 @@ fun ModelPickerDialog(
     serverName: String,
     currentModel: String,
     discoveredModels: List<String>,
+    savedModelIds: Set<String>,
     isRefreshing: Boolean,
     onRefreshModels: () -> Unit,
+    onConfigureModelProfile: (String) -> Unit,
     onSelectModel: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -321,6 +444,7 @@ fun ModelPickerDialog(
                     ) {
                         items(discoveredModels) { model ->
                             val selected = model == currentModel
+                            val hasProfile = savedModelIds.contains(model)
                             Surface(
                                 onClick = { onSelectModel(model) },
                                 shape = RoundedCornerShape(12.dp),
@@ -340,7 +464,7 @@ fun ModelPickerDialog(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                        .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
@@ -359,21 +483,47 @@ fun ModelPickerDialog(
                                             },
                                             modifier = Modifier.size(18.dp)
                                         )
-                                        Text(
-                                            text = model,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = model,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (hasProfile) {
+                                                Text(
+                                                    text = "Saved profile",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
                                     }
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = "Selected model",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (selected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = "Selected model",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onConfigureModelProfile(model) },
+                                            modifier = Modifier.testTag("configure_model_profile_$model")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Tune,
+                                                contentDescription = "Edit saved profile for $model",
+                                                tint = if (hasProfile) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -394,16 +544,32 @@ fun ModelPickerDialog(
                     }
                 }
 
-                OutlinedTextField(
-                    value = customModel,
-                    onValueChange = { customModel = it },
-                    label = { Text("Custom Model ID") },
-                    placeholder = { Text("e.g. llama-3.2-3b-instruct or bionic-rag") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("custom_model_input")
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    OutlinedTextField(
+                        value = customModel,
+                        onValueChange = { customModel = it },
+                        label = { Text("Custom Model ID") },
+                        placeholder = { Text("e.g. llama-3.2-3b-instruct or bionic-rag") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("custom_model_input")
+                    )
+                    IconButton(
+                        onClick = { onConfigureModelProfile(customModel) },
+                        enabled = customModel.isNotBlank(),
+                        modifier = Modifier.testTag("configure_custom_model_profile_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Configure profile for custom model"
+                        )
+                    }
+                }
             }
         },
         confirmButton = {

@@ -30,12 +30,14 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -77,6 +79,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.BackendType
+import com.example.data.local.ModelProfileEntity
 import com.example.data.local.ServerProfileEntity
 import com.example.ui.components.LocalNetworkPermissionBanner
 import com.example.ui.theme.EmeraldOnline
@@ -87,11 +90,14 @@ import kotlin.math.roundToInt
 @Composable
 fun ServersScreen(
     profiles: List<ServerProfileEntity>,
+    modelProfiles: List<ModelProfileEntity> = emptyList(),
     testingProfileIds: Set<Long>,
     snackbarHostState: SnackbarHostState,
     showLocalNetworkPermissionBanner: Boolean = false,
     onRequestLocalNetworkPermission: () -> Unit = {},
     onOpenAppSettings: () -> Unit = {},
+    onOpenSystemPrompts: () -> Unit = {},
+    onEditModelProfile: (serverProfileId: Long, modelId: String) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onActivateProfile: (ServerProfileEntity) -> Unit,
     onTestConnection: (ServerProfileEntity) -> Unit,
@@ -144,6 +150,18 @@ fun ServersScreen(
                         )
                     }
                 },
+                actions = {
+                    IconButton(
+                        onClick = onOpenSystemPrompts,
+                        modifier = Modifier.testTag("open_prompts_from_servers_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = "Manage named system prompts",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
                 )
@@ -192,15 +210,18 @@ fun ServersScreen(
                 }
 
                 items(profiles, key = { it.id }) { profile ->
+                    val nodeModelProfiles = modelProfiles.filter { it.serverProfileId == profile.id }
                     ServerProfileCard(
                         profile = profile,
+                        savedModelProfiles = nodeModelProfiles,
                         isTesting = testingProfileIds.contains(profile.id),
                         canDelete = profiles.size > 1,
                         onActivate = { onActivateProfile(profile) },
                         onTest = { onTestConnection(profile) },
                         onEdit = { editingProfile = profile },
                         onDelete = { onDeleteProfile(profile) },
-                        onSelectCachedModel = { model -> onSelectModelOnProfile(profile, model) }
+                        onSelectCachedModel = { model -> onSelectModelOnProfile(profile, model) },
+                        onEditModelProfile = { model -> onEditModelProfile(profile.id, model) }
                     )
                 }
             }
@@ -276,13 +297,15 @@ private fun NetworkTipsBanner() {
 @Composable
 private fun ServerProfileCard(
     profile: ServerProfileEntity,
+    savedModelProfiles: List<ModelProfileEntity>,
     isTesting: Boolean,
     canDelete: Boolean,
     onActivate: () -> Unit,
     onTest: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
-    onSelectCachedModel: (String) -> Unit
+    onSelectCachedModel: (String) -> Unit,
+    onEditModelProfile: (String) -> Unit
 ) {
     val backendType = profile.parsedBackendType
     val accent = when (backendType) {
@@ -459,26 +482,51 @@ private fun ServerProfileCard(
                 )
             }
 
-            // Discovered models chip strip
-            val models = profile.cachedModels
-            if (models.isNotEmpty()) {
+            // Discovered models chip strip + per-model profile badges
+            val savedModelIds = savedModelProfiles.map { it.modelId }.toSet()
+            val allKnownModels = (profile.cachedModels + savedModelProfiles.map { it.modelId } +
+                listOfNotNull(profile.defaultModel.takeIf { it.isNotBlank() })).distinct()
+            if (allKnownModels.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Loaded Models (tap to set default)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Models (tap to set default)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (savedModelProfiles.isNotEmpty()) {
+                            Text(
+                                text = "${savedModelProfiles.size} profile${if (savedModelProfiles.size == 1) "" else "s"} saved",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        models.forEach { modelId ->
+                        allKnownModels.forEach { modelId ->
                             val selected = profile.defaultModel == modelId
+                            val hasProfile = savedModelIds.contains(modelId)
                             FilterChip(
                                 selected = selected,
                                 onClick = { onSelectCachedModel(modelId) },
+                                leadingIcon = if (hasProfile) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Tune,
+                                            contentDescription = "Saved model profile",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                } else null,
                                 label = {
                                     Text(
                                         text = modelId,
@@ -489,6 +537,25 @@ private fun ServerProfileCard(
                             )
                         }
                     }
+                    val activeModelForNode = profile.defaultModel.ifBlank { allKnownModels.first() }
+                    AssistChip(
+                        onClick = { onEditModelProfile(activeModelForNode) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = "Edit Profile: $activeModelForNode",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        modifier = Modifier.testTag("edit_node_model_profile_${profile.id}")
+                    )
                 }
             }
 

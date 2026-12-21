@@ -8,7 +8,9 @@ import com.example.data.local.BackendType
 import com.example.data.local.ConversationEntity
 import com.example.data.local.LocalNodeDatabase
 import com.example.data.local.MessageEntity
+import com.example.data.local.ModelProfileEntity
 import com.example.data.local.ServerProfileEntity
+import com.example.data.local.SystemPromptEntity
 import com.example.data.media.ImageAttachmentManager
 import com.example.data.media.ImageImportResult
 import com.example.data.media.PendingImageAttachment
@@ -50,6 +52,8 @@ data class LocalNodeUiState(
     val conversations: List<ConversationEntity> = emptyList(),
     val currentConversation: ConversationEntity? = null,
     val messages: List<MessageEntity> = emptyList(),
+    val systemPrompts: List<SystemPromptEntity> = emptyList(),
+    val modelProfiles: List<ModelProfileEntity> = emptyList(),
     val streaming: StreamingMessageState = StreamingMessageState(),
     val testingProfileIds: Set<Long> = emptySet(),
     val draftInput: String = "",
@@ -58,6 +62,8 @@ data class LocalNodeUiState(
     val drawerSearchQuery: String = "",
     val showParametersSheet: Boolean = false,
     val showModelPicker: Boolean = false,
+    val showSystemPromptsDialog: Boolean = false,
+    val editingModelProfileTarget: Pair<Long, String>? = null,
     val snackbarMessage: String? = null
 ) {
     val activeModelId: String
@@ -65,6 +71,38 @@ data class LocalNodeUiState(
             ?: activeProfile?.defaultModel?.takeIf { it.isNotBlank() }
             ?: activeProfile?.cachedModels?.firstOrNull()
             ?: ""
+
+    val globalDefaultPrompt: SystemPromptEntity?
+        get() = systemPrompts.firstOrNull { it.isGlobalDefault }
+
+    val activeModelProfile: ModelProfileEntity?
+        get() {
+            val serverId = activeProfile?.id ?: return null
+            val model = activeModelId
+            if (model.isBlank()) return null
+            return modelProfiles.firstOrNull { it.serverProfileId == serverId && it.modelId == model }
+        }
+
+    fun getModelProfile(serverProfileId: Long, modelId: String): ModelProfileEntity? =
+        modelProfiles.firstOrNull { it.serverProfileId == serverProfileId && it.modelId == modelId }
+
+    fun getSystemPromptById(id: Long?): SystemPromptEntity? =
+        if (id == null) null else systemPrompts.firstOrNull { it.id == id }
+
+    fun resolveEffectivePromptLabel(serverProfileId: Long?, modelId: String): Pair<String, String> {
+        val modelProfile = if (serverProfileId != null && modelId.isNotBlank()) {
+            getModelProfile(serverProfileId, modelId)
+        } else null
+        val named = getSystemPromptById(modelProfile?.systemPromptId)
+        val global = globalDefaultPrompt
+        return when {
+            named != null -> named.content to "Model default: ${named.name}"
+            modelProfile?.customSystemPrompt != null ->
+                modelProfile.customSystemPrompt to "Model default: Custom"
+            global != null -> global.content to "Global default: ${global.name}"
+            else -> ConversationEntity.DEFAULT_SYSTEM_PROMPT to "Built-in default"
+        }
+    }
 
     val filteredConversations: List<ConversationEntity>
         get() = if (drawerSearchQuery.isBlank()) {
@@ -88,6 +126,8 @@ private data class SessionUiControls(
     val testingProfileIds: Set<Long> = emptySet(),
     val showParametersSheet: Boolean = false,
     val showModelPicker: Boolean = false,
+    val showSystemPromptsDialog: Boolean = false,
+    val editingModelProfileTarget: Pair<Long, String>? = null,
     val snackbarMessage: String? = null
 )
 
@@ -100,6 +140,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
         serverProfileDao = database.serverProfileDao(),
         conversationDao = database.conversationDao(),
         messageDao = database.messageDao(),
+        systemPromptDao = database.systemPromptDao(),
+        modelProfileDao = database.modelProfileDao(),
         apiClient = apiClient
     )
 
@@ -117,12 +159,20 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
         if (id == null) flowOf(emptyList()) else repository.observeMessages(id)
     }
 
+    private val defaultsBundleFlow = combine(
+        repository.allSystemPrompts,
+        repository.allModelProfiles
+    ) { prompts, modelProfiles ->
+        prompts to modelProfiles
+    }
+
     val uiState: StateFlow<LocalNodeUiState> = combine(
         repository.allProfiles,
         repository.activeProfile,
         repository.allConversations,
         currentConversationFlow,
         messagesFlow,
+        defaultsBundleFlow,
         streamingState,
         controls
     ) { values ->
@@ -134,8 +184,10 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
         val currentConversation = values[3] as ConversationEntity?
         @Suppress("UNCHECKED_CAST")
         val messages = values[4] as List<MessageEntity>
-        val streaming = values[5] as StreamingMessageState
-        val ctrl = values[6] as SessionUiControls
+        @Suppress("UNCHECKED_CAST")
+        val (prompts, modelProfiles) = values[5] as Pair<List<SystemPromptEntity>, List<ModelProfileEntity>>
+        val streaming = values[6] as StreamingMessageState
+        val ctrl = values[7] as SessionUiControls
 
         LocalNodeUiState(
             activeScreen = ctrl.activeScreen,
@@ -145,6 +197,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
             conversations = conversations,
             currentConversation = currentConversation,
             messages = messages,
+            systemPrompts = prompts,
+            modelProfiles = modelProfiles,
             streaming = streaming,
             testingProfileIds = ctrl.testingProfileIds,
             draftInput = ctrl.draftInput,
@@ -153,6 +207,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
             drawerSearchQuery = ctrl.drawerSearchQuery,
             showParametersSheet = ctrl.showParametersSheet,
             showModelPicker = ctrl.showModelPicker,
+            showSystemPromptsDialog = ctrl.showSystemPromptsDialog,
+            editingModelProfileTarget = ctrl.editingModelProfileTarget,
             snackbarMessage = ctrl.snackbarMessage
         )
     }.stateIn(
@@ -163,7 +219,9 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch {
+            repository.migratePlaintextSecretsToEncrypted()
             repository.ensureDefaultProfiles()
+            repository.ensureDefaultSystemPrompts()
         }
     }
 
@@ -189,6 +247,20 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setModelPickerVisible(visible: Boolean) {
         controls.update { it.copy(showModelPicker = visible) }
+    }
+
+    fun setSystemPromptsDialogVisible(visible: Boolean) {
+        controls.update { it.copy(showSystemPromptsDialog = visible) }
+    }
+
+    fun openModelProfileEditor(serverProfileId: Long, modelId: String) {
+        val cleanModel = modelId.trim()
+        if (cleanModel.isEmpty()) return
+        controls.update { it.copy(editingModelProfileTarget = serverProfileId to cleanModel) }
+    }
+
+    fun closeModelProfileEditor() {
+        controls.update { it.copy(editingModelProfileTarget = null) }
     }
 
     fun dismissSnackbar() {
@@ -295,6 +367,134 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun saveSystemPrompt(
+        existingId: Long,
+        name: String,
+        content: String,
+        setAsGlobalDefault: Boolean
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            showMessage("Enter a name for the system prompt.")
+            return
+        }
+        viewModelScope.launch {
+            val savedId = repository.saveSystemPrompt(
+                prompt = SystemPromptEntity(
+                    id = existingId,
+                    name = cleanName,
+                    content = content
+                ),
+                setAsGlobalDefault = setAsGlobalDefault
+            )
+            if (savedId > 0L) {
+                showMessage(
+                    if (setAsGlobalDefault) {
+                        "Saved \"$cleanName\" as global default"
+                    } else {
+                        "Saved prompt \"$cleanName\""
+                    }
+                )
+            }
+        }
+    }
+
+    fun setGlobalDefaultSystemPrompt(prompt: SystemPromptEntity) {
+        viewModelScope.launch {
+            repository.setGlobalDefaultSystemPrompt(prompt.id)
+            showMessage("\"${prompt.name}\" set as global default")
+        }
+    }
+
+    fun deleteSystemPrompt(prompt: SystemPromptEntity) {
+        viewModelScope.launch {
+            repository.deleteSystemPrompt(prompt)
+            showMessage("Deleted prompt \"${prompt.name}\"")
+        }
+    }
+
+    fun applySystemPromptToSession(prompt: SystemPromptEntity) {
+        viewModelScope.launch {
+            val currentConv = uiState.value.currentConversation
+            if (currentConv != null) {
+                repository.updateConversation(currentConv.copy(systemPrompt = prompt.content))
+            } else {
+                val activeProfile = uiState.value.activeProfile ?: return@launch
+                val newId = repository.createConversation(
+                    profile = activeProfile,
+                    title = "New Session",
+                    modelId = uiState.value.activeModelId,
+                    overrideSystemPrompt = prompt.content
+                )
+                selectedConversationId.value = newId
+            }
+            controls.update {
+                it.copy(
+                    showSystemPromptsDialog = false,
+                    snackbarMessage = "Applied \"${prompt.name}\" to session"
+                )
+            }
+        }
+    }
+
+    fun saveModelProfile(
+        serverProfileId: Long,
+        modelId: String,
+        systemPromptId: Long?,
+        customSystemPrompt: String?,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int
+    ) {
+        val cleanModel = modelId.trim()
+        if (cleanModel.isEmpty()) return
+        viewModelScope.launch {
+            repository.upsertModelProfile(
+                serverProfileId = serverProfileId,
+                modelId = cleanModel,
+                systemPromptId = systemPromptId,
+                customSystemPrompt = customSystemPrompt,
+                temperature = temperature,
+                topP = topP,
+                maxTokens = maxTokens
+            )
+            // If editing the currently open session's model & node, also sync live session params.
+            val currentConv = uiState.value.currentConversation
+            if (currentConv != null &&
+                currentConv.serverProfileId == serverProfileId &&
+                currentConv.modelId == cleanModel
+            ) {
+                val defaults = repository.resolveEffectiveDefaults(serverProfileId, cleanModel)
+                repository.updateConversation(
+                    currentConv.copy(
+                        systemPrompt = defaults.systemPrompt,
+                        temperature = defaults.temperature,
+                        topP = defaults.topP,
+                        maxTokens = defaults.maxTokens
+                    )
+                )
+            }
+            controls.update {
+                it.copy(
+                    editingModelProfileTarget = null,
+                    snackbarMessage = "Saved profile for $cleanModel"
+                )
+            }
+        }
+    }
+
+    fun deleteModelProfile(profile: ModelProfileEntity) {
+        viewModelScope.launch {
+            repository.deleteModelProfile(profile.id)
+            controls.update {
+                it.copy(
+                    editingModelProfileTarget = null,
+                    snackbarMessage = "Removed profile for ${profile.modelId}"
+                )
+            }
+        }
+    }
+
     fun selectModel(modelId: String) {
         val trimmed = modelId.trim()
         viewModelScope.launch {
@@ -303,10 +503,31 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                 repository.saveProfile(activeProfile.copy(defaultModel = trimmed), activate = false)
             }
             val currentConv = uiState.value.currentConversation
+            val defaults = activeProfile?.let { repository.resolveEffectiveDefaults(it.id, trimmed) }
             if (currentConv != null) {
-                repository.updateConversation(currentConv.copy(modelId = trimmed))
+                repository.updateConversation(
+                    if (defaults != null && defaults.modelProfile != null) {
+                        currentConv.copy(
+                            modelId = trimmed,
+                            systemPrompt = defaults.systemPrompt,
+                            temperature = defaults.temperature,
+                            topP = defaults.topP,
+                            maxTokens = defaults.maxTokens
+                        )
+                    } else {
+                        currentConv.copy(modelId = trimmed)
+                    }
+                )
             }
-            controls.update { it.copy(showModelPicker = false) }
+            val msg = if (defaults?.modelProfile != null) {
+                "Loaded saved profile for $trimmed"
+            } else null
+            controls.update {
+                it.copy(
+                    showModelPicker = false,
+                    snackbarMessage = msg ?: it.snackbarMessage
+                )
+            }
         }
     }
 
@@ -332,19 +553,12 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                 val newId = repository.createConversation(
                     profile = activeProfile,
                     title = "New Session",
-                    modelId = activeProfile.defaultModel
+                    modelId = uiState.value.activeModelId,
+                    overrideSystemPrompt = systemPrompt.trim(),
+                    overrideTemperature = temperature,
+                    overrideTopP = topP,
+                    overrideMaxTokens = maxTokens
                 )
-                val created = ConversationEntity(
-                    id = newId,
-                    title = "New Session",
-                    serverProfileId = activeProfile.id,
-                    modelId = activeProfile.defaultModel,
-                    systemPrompt = systemPrompt.trim(),
-                    temperature = temperature,
-                    topP = topP,
-                    maxTokens = maxTokens
-                )
-                repository.updateConversation(created)
                 selectedConversationId.value = newId
             }
             controls.update {
@@ -353,6 +567,48 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                     snackbarMessage = "Session parameters updated"
                 )
             }
+        }
+    }
+
+    fun saveSessionAsModelProfile(
+        systemPrompt: String,
+        selectedPromptId: Long?,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int
+    ) {
+        val activeProfile = uiState.value.activeProfile ?: run {
+            showMessage("Select a local server node first.")
+            return
+        }
+        val modelId = uiState.value.activeModelId.trim()
+        if (modelId.isEmpty()) {
+            showMessage("Select a model first before saving a model profile.")
+            return
+        }
+        viewModelScope.launch {
+            repository.upsertModelProfile(
+                serverProfileId = activeProfile.id,
+                modelId = modelId,
+                systemPromptId = selectedPromptId,
+                customSystemPrompt = if (selectedPromptId == null) systemPrompt.trim() else null,
+                temperature = temperature,
+                topP = topP,
+                maxTokens = maxTokens
+            )
+            // Keep current conversation synced too
+            val currentConv = uiState.value.currentConversation
+            if (currentConv != null) {
+                repository.updateConversation(
+                    currentConv.copy(
+                        systemPrompt = systemPrompt.trim(),
+                        temperature = temperature,
+                        topP = topP,
+                        maxTokens = maxTokens
+                    )
+                )
+            }
+            showMessage("Saved default profile for $modelId on ${activeProfile.name}")
         }
     }
 
@@ -471,7 +727,8 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             val existingMessages = repository.getMessagesSnapshot(conversationId)
-            val currentConv = uiState.value.currentConversation?.takeIf { it.id == conversationId }
+            val currentConv = repository.getConversationSnapshot(conversationId)
+                ?: uiState.value.currentConversation?.takeIf { it.id == conversationId }
                 ?: ConversationEntity(
                     id = conversationId,
                     title = fallbackTitle,
