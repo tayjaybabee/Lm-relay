@@ -1,8 +1,10 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.data.local.BackendType
 import com.example.data.local.ConversationDao
 import com.example.data.local.ConversationEntity
+import com.example.data.local.LocalNodeDatabase
 import com.example.data.local.MessageDao
 import com.example.data.local.MessageEntity
 import com.example.data.local.ModelProfileDao
@@ -48,6 +50,7 @@ data class EffectiveModelDefaults(
 )
 
 class LocalNodeRepository(
+    private val database: LocalNodeDatabase,
     private val serverProfileDao: ServerProfileDao,
     private val conversationDao: ConversationDao,
     private val messageDao: MessageDao,
@@ -532,7 +535,7 @@ class LocalNodeRepository(
     suspend fun importSettingsBackup(
         payload: SettingsBackupPayload,
         replaceExisting: Boolean
-    ): SettingsImportSummary {
+    ): SettingsImportSummary = database.withTransaction {
         val validServers = payload.servers
             .take(MAX_IMPORT_SERVERS)
             .filter { it.name.isNotBlank() && it.baseUrl.isNotBlank() }
@@ -546,25 +549,19 @@ class LocalNodeRepository(
             .take(MAX_IMPORT_CONVERSATIONS)
             .filter { it.title.isNotBlank() || it.messages.isNotEmpty() }
 
-        if (validServers.isEmpty() &&
+        if (!replaceExisting && validServers.isEmpty() &&
             validPrompts.isEmpty() &&
             validModelProfiles.isEmpty() &&
             validConversations.isEmpty()
         ) {
-            return SettingsImportSummary(0, 0, 0, 0)
+            return@withTransaction SettingsImportSummary(0, 0, 0, 0)
         }
 
         if (replaceExisting) {
             modelProfileDao.deleteAllModelProfiles()
-            if (validPrompts.isNotEmpty()) {
-                systemPromptDao.deleteAllPrompts()
-            }
-            if (validServers.isNotEmpty()) {
-                serverProfileDao.deleteAllProfiles()
-            }
-            if (validConversations.isNotEmpty()) {
-                conversationDao.deleteAllConversations()
-            }
+            systemPromptDao.deleteAllPrompts()
+            serverProfileDao.deleteAllProfiles()
+            conversationDao.deleteAllConversations()
         }
 
         val existingPromptsByName = systemPromptDao.observeAllPrompts().first()
@@ -767,7 +764,7 @@ class LocalNodeRepository(
             }
         }
 
-        return SettingsImportSummary(
+        SettingsImportSummary(
             serversImported = serversImported,
             promptsImported = promptsImported,
             modelProfilesImported = modelProfilesImported,

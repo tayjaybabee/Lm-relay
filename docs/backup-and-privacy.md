@@ -11,7 +11,7 @@ from the backup; the app cannot recover a lost key.
 
 To restore, open the import tab, select the backup file and enter its original
 key. Choose **Merge** to update matching settings and add new ones, or **Replace**
-to replace existing settings and any included conversation history.
+to replace all existing settings and conversation history.
 Back up the destination first. Merge matches prompt names and server URLs
 (and names when available). Conversations are imported separately: a chat with
 the same title and creation time is skipped entirely, so its existing history
@@ -19,6 +19,12 @@ is not updated and newer messages in the backup are not restored. Merge is not
 a read-only preview or guaranteed deduplication of chat history.
 
 ```{warning}
+Only import backups from trusted sources. Verify imported server URLs and API
+keys before sending chats: an imported server can become active and receive
+your chat history and configured key.
+
+Replace deletes all existing servers, prompts, model profiles and chats, even
+when a backup has empty or invalid categories or was exported without chats.
 Image files are not included in the current encrypted settings backup.
 Do not treat it as a complete archive of multimodal chats. Replacement can
 delete existing records. Verify the restored profiles and history before

@@ -144,6 +144,7 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
     private val database = LocalNodeDatabase.getInstance(application)
     private val apiClient = LocalLlmApiClient()
     private val repository = LocalNodeRepository(
+        database = database,
         serverProfileDao = database.serverProfileDao(),
         conversationDao = database.conversationDao(),
         messageDao = database.messageDao(),
@@ -986,7 +987,7 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                                 payload = decrypted.payload,
                                 replaceExisting = replaceExisting
                             )
-                            if (summary.serversImported == 0 &&
+                            if (!replaceExisting && summary.serversImported == 0 &&
                                 summary.promptsImported == 0 &&
                                 summary.modelProfilesImported == 0 &&
                                 summary.conversationsImported == 0

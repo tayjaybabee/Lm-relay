@@ -84,8 +84,8 @@ The parser handles single-line data events and raw JSON lines as fallback,
 skips comments and malformed chunks, and uses the first choice. It extracts
 reasoning_content or reasoning as well as visible content, and separates
 inline think tags, even if a tag spans chunks. A JSON response content type
-takes the non-streaming path. End of stream also terminates parsing;
-an end marker alone does not establish application-level completeness.
+takes the non-streaming path. The client treats `[DONE]` or end of stream
+as completion without validating semantic completeness.
 
 For non-streaming, return JSON with choices[0].message.content and optional
 model and usage fields; delta is also accepted. Usage may include
@@ -99,18 +99,20 @@ available. The client emits delta, completed or failure events.
 ## Test a backend
 
 With a local test server, run the following from a terminal on the host or
-another authorized client. Replace the port and model to match the server.
+another authorized client. Replace the example address, port and model to match
+the server. The address must be reachable from the client; `127.0.0.1` works
+only when running the commands on the server host.
 Use an environment variable containing your token if required; do not
 paste a real token into saved scripts. These examples assume an authenticated API.
 
 ```bash
 curl -fsS -H "Authorization: Bearer $LOCAL_LLM_TOKEN" \
-  http://127.0.0.1:1234/v1/models
+  http://192.168.1.25:1234/v1/models
 
 curl -fsS -H "Authorization: Bearer $LOCAL_LLM_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"model":"example-model","messages":[{"role":"user","content":"Say ready"}],"stream":false}' \
-  http://127.0.0.1:1234/v1/chat/completions
+  http://192.168.1.25:1234/v1/chat/completions
 ```
 
 For servers configured without authentication, omit the Authorization header.

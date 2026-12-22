@@ -72,7 +72,7 @@
     <string name="backup_mode_merge">Merge</string>
     <string name="backup_mode_replace">Replace</string>
     <string name="backup_mode_merge_hint">Updates matching servers and prompts and adds new ones. Imports any new chats in the backup.</string>
-    <string name="backup_mode_replace_hint">Replaces saved servers, prompts, and model profiles (and chats only if included in the backup).</string>
+    <string name="backup_mode_replace_hint">Deletes all saved servers, prompts, model profiles, and chats before restoring. Chats are deleted even if excluded from the backup.</string>
     <string name="backup_include_chats_label">Include chat history (%1$d)</string>
     <string name="backup_include_chats_hint">Encrypts all saved chats &amp; messages inside the backup file</string>
     <string name="action_export_chat">Export chat</string>

@@ -13,14 +13,21 @@ import com.example.data.export.ChatExporter
 import com.example.data.local.ConversationEntity
 import com.example.data.local.LocalNodeDatabase
 import com.example.data.local.MessageEntity
+import com.example.data.local.ModelProfileEntity
+import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SystemPromptEntity
 import com.example.data.media.ImageAttachmentManager
 import com.example.data.media.ImageImportResult
 import com.example.data.remote.LocalLlmApiClient
 import com.example.data.repository.LocalNodeRepository
 import com.example.data.security.BackupDecryptResult
+import com.example.data.security.ConversationBackupItem
 import com.example.data.security.LocalCryptoVault
+import com.example.data.security.ModelProfileBackupItem
+import com.example.data.security.ServerBackupItem
 import com.example.data.security.SettingsBackupCrypto
+import com.example.data.security.SettingsBackupPayload
+import com.example.data.security.SystemPromptBackupItem
 import com.example.data.security.VaultKeyProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -120,6 +127,7 @@ class ExampleRobolectricTest {
             .build()
         val vault = createTestVault()
         val repo = LocalNodeRepository(
+            database = db,
             serverProfileDao = db.serverProfileDao(),
             conversationDao = db.conversationDao(),
             messageDao = db.messageDao(),
@@ -349,6 +357,7 @@ class ExampleRobolectricTest {
         val sourceVault = createTestVault()
         val destVault = createTestVault()
         val sourceRepo = LocalNodeRepository(
+            database = sourceDb,
             serverProfileDao = sourceDb.serverProfileDao(),
             conversationDao = sourceDb.conversationDao(),
             messageDao = sourceDb.messageDao(),
@@ -358,6 +367,7 @@ class ExampleRobolectricTest {
             cryptoVault = sourceVault
         )
         val destRepo = LocalNodeRepository(
+            database = destDb,
             serverProfileDao = destDb.serverProfileDao(),
             conversationDao = destDb.conversationDao(),
             messageDao = destDb.messageDao(),
@@ -501,6 +511,111 @@ class ExampleRobolectricTest {
         } finally {
             sourceDb.close()
             destDb.close()
+        }
+    }
+
+    @Test
+    fun `replace clears empty and invalid backup categories including omitted chats`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, LocalNodeDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val repo = LocalNodeRepository(
+            database = db,
+            serverProfileDao = db.serverProfileDao(),
+            conversationDao = db.conversationDao(),
+            messageDao = db.messageDao(),
+            systemPromptDao = db.systemPromptDao(),
+            modelProfileDao = db.modelProfileDao(),
+            apiClient = LocalLlmApiClient(),
+            cryptoVault = createTestVault()
+        )
+        try {
+            val empty = SettingsBackupPayload(exportedAtEpochMs = 0, appVersionName = "test")
+            val invalid = empty.copy(
+                servers = listOf(ServerBackupItem(exportId = "bad", name = "", backendType = "", baseUrl = "")),
+                systemPrompts = listOf(SystemPromptBackupItem(exportId = "bad", name = "", content = "")),
+                modelProfiles = listOf(ModelProfileBackupItem(serverExportId = "", modelId = "")),
+                conversations = listOf(ConversationBackupItem(title = ""))
+            )
+            val serverOnly = empty.copy(
+                servers = listOf(ServerBackupItem(exportId = "new", name = "New", backendType = "CUSTOM", baseUrl = "http://localhost"))
+            )
+            for (payload in listOf(empty, invalid, serverOnly)) {
+                val serverId = db.serverProfileDao().insertProfile(ServerProfileEntity(name = "Old", baseUrl = "http://localhost"))
+                val promptId = db.systemPromptDao().insertPrompt(SystemPromptEntity(name = "Old", content = "Old"))
+                db.modelProfileDao().upsertModelProfile(ModelProfileEntity(serverProfileId = serverId, modelId = "old", systemPromptId = promptId))
+                val chatId = db.conversationDao().insertConversation(ConversationEntity(title = "Old", serverProfileId = serverId))
+                db.messageDao().insertMessage(MessageEntity(conversationId = chatId, role = "user", content = "Old"))
+
+                repo.importSettingsBackup(payload, replaceExisting = true)
+
+                assertEquals(
+                    if (payload == serverOnly) listOf("New") else emptyList(),
+                    db.serverProfileDao().observeAllProfiles().first().map { it.name }
+                )
+                assertTrue(db.systemPromptDao().observeAllPrompts().first().isEmpty())
+                assertTrue(db.modelProfileDao().observeAllModelProfiles().first().isEmpty())
+                assertTrue(db.conversationDao().observeAllConversations().first().isEmpty())
+                assertTrue(db.messageDao().getMessagesSnapshot(chatId).isEmpty())
+                db.serverProfileDao().deleteAllProfiles()
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `failed imports roll back changes for merge and replace`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        for (replace in listOf(false, true)) {
+            val db = Room.inMemoryDatabaseBuilder(context, LocalNodeDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+            val repo = LocalNodeRepository(
+                database = db,
+                serverProfileDao = db.serverProfileDao(),
+                conversationDao = db.conversationDao(),
+                messageDao = db.messageDao(),
+                systemPromptDao = db.systemPromptDao(),
+                modelProfileDao = db.modelProfileDao(),
+                apiClient = LocalLlmApiClient(),
+                cryptoVault = createTestVault()
+            )
+            try {
+                val serverId = db.serverProfileDao().insertProfile(ServerProfileEntity(name = "Old", baseUrl = "http://localhost"))
+                val promptId = db.systemPromptDao().insertPrompt(SystemPromptEntity(name = "Old", content = "Old"))
+                db.modelProfileDao().upsertModelProfile(ModelProfileEntity(serverProfileId = serverId, modelId = "old", systemPromptId = promptId))
+                val chatId = db.conversationDao().insertConversation(ConversationEntity(title = "Old", serverProfileId = serverId))
+                db.messageDao().insertMessage(MessageEntity(conversationId = chatId, role = "user", content = "Old"))
+                val servers = db.serverProfileDao().observeAllProfiles().first()
+                val prompts = db.systemPromptDao().observeAllPrompts().first()
+                val profiles = db.modelProfileDao().observeAllModelProfiles().first()
+                val chats = db.conversationDao().observeAllConversations().first()
+                val messages = db.messageDao().getMessagesSnapshot(chatId)
+                db.openHelper.writableDatabase.execSQL(
+                    "CREATE TRIGGER fail_prompt BEFORE INSERT ON system_prompts WHEN NEW.name = 'Fail' BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+                )
+                val payload = SettingsBackupPayload(
+                    exportedAtEpochMs = 0,
+                    appVersionName = "test",
+                    systemPrompts = listOf(
+                        SystemPromptBackupItem(exportId = "first", name = "First", content = "First"),
+                        SystemPromptBackupItem(exportId = "fail", name = "Fail", content = "Fail")
+                    )
+                )
+
+                val result = runCatching { repo.importSettingsBackup(payload, replaceExisting = replace) }
+
+                assertTrue(result.isFailure)
+                assertEquals(servers, db.serverProfileDao().observeAllProfiles().first())
+                assertEquals(prompts, db.systemPromptDao().observeAllPrompts().first())
+                assertEquals(profiles, db.modelProfileDao().observeAllModelProfiles().first())
+                assertEquals(chats, db.conversationDao().observeAllConversations().first())
+                assertEquals(messages, db.messageDao().getMessagesSnapshot(chatId))
+            } finally {
+                db.close()
+            }
         }
     }
 
