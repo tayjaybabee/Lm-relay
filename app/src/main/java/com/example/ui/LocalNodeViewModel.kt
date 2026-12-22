@@ -4,6 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.data.export.ChatExportFormat
+import com.example.data.export.ChatExporter
 import com.example.data.local.BackendType
 import com.example.data.local.ConversationEntity
 import com.example.data.local.LocalNodeDatabase
@@ -17,10 +20,14 @@ import com.example.data.media.PendingImageAttachment
 import com.example.data.remote.LocalLlmApiClient
 import com.example.data.remote.StreamEvent
 import com.example.data.repository.LocalNodeRepository
+import com.example.data.security.BackupDecryptResult
+import com.example.data.security.SettingsBackupCrypto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -287,12 +294,16 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
         controls.update { it.copy(activeScreen = AppScreen.CHAT) }
     }
 
-    fun attachImages(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun attachImages(uris: List<Uri>, onComplete: (() -> Unit)? = null) {
+        if (uris.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
         val currentCount = controls.value.pendingAttachments.size
         val remainingSlots = (MAX_ATTACHMENTS - currentCount).coerceAtLeast(0)
         if (remainingSlots == 0) {
             showMessage("Maximum of $MAX_ATTACHMENTS images per message.")
+            onComplete?.invoke()
             return
         }
 
@@ -331,6 +342,7 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             } finally {
                 controls.update { it.copy(isImportingImages = false) }
+                onComplete?.invoke()
             }
         }
     }
@@ -911,6 +923,169 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                     streamingState.value = StreamingMessageState()
                 }
             }
+        }
+    }
+
+    fun exportEncryptedBackup(
+        targetUri: Uri,
+        passphrase: String,
+        includeChats: Boolean = false,
+        onResult: (success: Boolean, message: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val payload = repository.buildSettingsBackupPayload(
+                        appVersionName = BuildConfig.VERSION_NAME,
+                        includeChats = includeChats
+                    )
+                    val encryptedJson = SettingsBackupCrypto.encryptPayload(payload, passphrase)
+                    val outputStream = getApplication<Application>().contentResolver
+                        .openOutputStream(targetUri, "wt")
+                        ?: getApplication<Application>().contentResolver.openOutputStream(targetUri)
+                        ?: return@withContext false to "Could not open destination file for writing."
+                    outputStream.use { out ->
+                        out.write(encryptedJson.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    val parts = buildList {
+                        add("${payload.servers.size} servers")
+                        add("${payload.systemPrompts.size} prompts")
+                        add("${payload.modelProfiles.size} model profiles")
+                        if (includeChats) add("${payload.conversations.size} chats")
+                    }
+                    true to "Encrypted backup saved (${parts.joinToString(", ")})."
+                } catch (e: IllegalArgumentException) {
+                    false to (e.message ?: "Invalid encryption key.")
+                } catch (_: Exception) {
+                    false to "Failed to export encrypted backup."
+                }
+            }
+            if (result.first) {
+                showMessage(result.second)
+            }
+            onResult(result.first, result.second)
+        }
+    }
+
+    fun importEncryptedBackup(
+        sourceUri: Uri,
+        passphrase: String,
+        replaceExisting: Boolean,
+        onResult: (success: Boolean, message: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val rawText = readBoundedUtf8FromUri(sourceUri)
+                        ?: return@withContext false to "Could not read the selected backup file (or file exceeds 5 MB)."
+                    when (val decrypted = SettingsBackupCrypto.decryptPayload(rawText, passphrase)) {
+                        is BackupDecryptResult.Failure -> false to decrypted.reason
+                        is BackupDecryptResult.Success -> {
+                            val summary = repository.importSettingsBackup(
+                                payload = decrypted.payload,
+                                replaceExisting = replaceExisting
+                            )
+                            if (summary.serversImported == 0 &&
+                                summary.promptsImported == 0 &&
+                                summary.modelProfilesImported == 0 &&
+                                summary.conversationsImported == 0
+                            ) {
+                                false to "Backup decrypted, but contained no servers, prompts, profiles, or chats."
+                            } else {
+                                val parts = buildList {
+                                    add("${summary.serversImported} server(s)")
+                                    add("${summary.promptsImported} prompt(s)")
+                                    add("${summary.modelProfilesImported} model profile(s)")
+                                    if (summary.conversationsImported > 0) {
+                                        add("${summary.conversationsImported} chat(s)")
+                                    }
+                                }
+                                true to "Imported ${parts.joinToString(", ")}."
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    false to "Failed to import backup file."
+                }
+            }
+            if (result.first) {
+                showMessage(result.second)
+            }
+            onResult(result.first, result.second)
+        }
+    }
+
+    fun exportCurrentChat(
+        targetUri: Uri,
+        format: ChatExportFormat,
+        includeSystemPrompt: Boolean,
+        includeReasoning: Boolean,
+        onResult: (success: Boolean, message: String) -> Unit
+    ) {
+        val state = uiState.value
+        val conversation = state.currentConversation
+        if (conversation == null || state.messages.isEmpty()) {
+            onResult(false, "There are no messages in this chat to export yet.")
+            return
+        }
+        val serverName = state.profiles.firstOrNull { it.id == conversation.serverProfileId }?.name
+            ?: state.activeProfile?.name
+            ?: ""
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val freshConversation = repository.getConversationSnapshot(conversation.id) ?: conversation
+                    val freshMessages = repository.getMessagesSnapshot(conversation.id)
+                    if (freshMessages.isEmpty()) {
+                        return@withContext false to "There are no messages in this chat to export yet."
+                    }
+                    val exportedContent = ChatExporter.exportChat(
+                        conversation = freshConversation,
+                        messages = freshMessages,
+                        serverName = serverName,
+                        format = format,
+                        includeSystemPrompt = includeSystemPrompt,
+                        includeReasoning = includeReasoning
+                    )
+                    val outputStream = getApplication<Application>().contentResolver
+                        .openOutputStream(targetUri, "wt")
+                        ?: getApplication<Application>().contentResolver.openOutputStream(targetUri)
+                        ?: return@withContext false to "Could not open destination file for writing."
+                    outputStream.use { out ->
+                        out.write(exportedContent.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    true to "Exported chat (${freshMessages.size} messages) as ${format.label}."
+                } catch (_: Exception) {
+                    false to "Failed to export chat."
+                }
+            }
+            if (result.first) {
+                showMessage(result.second)
+            }
+            onResult(result.first, result.second)
+        }
+    }
+
+    private fun readBoundedUtf8FromUri(uri: Uri): String? {
+        val resolver = getApplication<Application>().contentResolver
+        val stream = resolver.openInputStream(uri) ?: return null
+        stream.use { input ->
+            val buffer = ByteArray(8192)
+            val output = ByteArrayOutputStream()
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > SettingsBackupCrypto.MAX_BACKUP_BYTES) {
+                    return null
+                }
+                output.write(buffer, 0, read)
+            }
+            return output.toString(Charsets.UTF_8.name())
         }
     }
 

@@ -6,14 +6,21 @@ import android.graphics.Color
 import android.net.Uri
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.app.AppVersionTracker
+import com.example.data.app.ReleaseNotes
+import com.example.data.export.ChatExportFormat
+import com.example.data.export.ChatExporter
 import com.example.data.local.ConversationEntity
 import com.example.data.local.LocalNodeDatabase
+import com.example.data.local.MessageEntity
 import com.example.data.local.SystemPromptEntity
 import com.example.data.media.ImageAttachmentManager
 import com.example.data.media.ImageImportResult
 import com.example.data.remote.LocalLlmApiClient
 import com.example.data.repository.LocalNodeRepository
+import com.example.data.security.BackupDecryptResult
 import com.example.data.security.LocalCryptoVault
+import com.example.data.security.SettingsBackupCrypto
 import com.example.data.security.VaultKeyProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -26,6 +33,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.ui.input.key.KeyEvent as ComposeKeyEvent
+import com.example.ui.desktop.ChromeOsSupport
+import com.example.ui.desktop.DesktopShortcutAction
 import java.io.File
 import java.io.FileOutputStream
 import javax.crypto.KeyGenerator
@@ -224,5 +235,345 @@ class ExampleRobolectricTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `ChromeOsSupport handles Enter to send Shift Enter newline and desktop shortcuts`() {
+        fun keyDown(keyCode: Int, metaState: Int = 0): ComposeKeyEvent =
+            ComposeKeyEvent(AndroidKeyEvent(0L, 0L, AndroidKeyEvent.ACTION_DOWN, keyCode, 0, metaState))
+
+        // Plain Enter sends on ChromeOS/desktop, but Shift+Enter inserts a newline
+        assertTrue(
+            ChromeOsSupport.shouldSendOnEnterKey(
+                keyDown(AndroidKeyEvent.KEYCODE_ENTER),
+                isDesktopEnvironment = true
+            )
+        )
+        assertFalse(
+            ChromeOsSupport.shouldSendOnEnterKey(
+                keyDown(AndroidKeyEvent.KEYCODE_ENTER, AndroidKeyEvent.META_SHIFT_ON),
+                isDesktopEnvironment = true
+            )
+        )
+
+        // Ctrl+Enter sends even on non-desktop environments
+        assertTrue(
+            ChromeOsSupport.shouldSendOnEnterKey(
+                keyDown(AndroidKeyEvent.KEYCODE_ENTER, AndroidKeyEvent.META_CTRL_ON),
+                isDesktopEnvironment = false
+            )
+        )
+
+        // Global Chromebook shortcuts
+        assertEquals(
+            DesktopShortcutAction.NEW_CHAT,
+            ChromeOsSupport.resolveGlobalShortcut(
+                keyDown(AndroidKeyEvent.KEYCODE_N, AndroidKeyEvent.META_CTRL_ON)
+            )
+        )
+        assertEquals(
+            DesktopShortcutAction.OPEN_MODEL_PICKER,
+            ChromeOsSupport.resolveGlobalShortcut(
+                keyDown(AndroidKeyEvent.KEYCODE_K, AndroidKeyEvent.META_CTRL_ON)
+            )
+        )
+        assertEquals(
+            DesktopShortcutAction.OPEN_PARAMETERS,
+            ChromeOsSupport.resolveGlobalShortcut(
+                keyDown(AndroidKeyEvent.KEYCODE_COMMA, AndroidKeyEvent.META_CTRL_ON)
+            )
+        )
+        assertEquals(
+            DesktopShortcutAction.OPEN_SERVERS,
+            ChromeOsSupport.resolveGlobalShortcut(
+                keyDown(
+                    AndroidKeyEvent.KEYCODE_S,
+                    AndroidKeyEvent.META_CTRL_ON or AndroidKeyEvent.META_SHIFT_ON
+                )
+            )
+        )
+        assertEquals(
+            DesktopShortcutAction.OPEN_SYSTEM_PROMPTS,
+            ChromeOsSupport.resolveGlobalShortcut(
+                keyDown(
+                    AndroidKeyEvent.KEYCODE_P,
+                    AndroidKeyEvent.META_CTRL_ON or AndroidKeyEvent.META_SHIFT_ON
+                )
+            )
+        )
+        assertEquals(
+            DesktopShortcutAction.ESCAPE,
+            ChromeOsSupport.resolveGlobalShortcut(keyDown(AndroidKeyEvent.KEYCODE_ESCAPE))
+        )
+    }
+
+    @Test
+    fun `AppVersionTracker and ReleaseNotes show updates once per version bump`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences(AppVersionTracker.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().clear().commit()
+
+        // First launch on v10 shows What's New for v10
+        assertTrue(AppVersionTracker.shouldShowWhatsNew(context, currentVersionCode = 10))
+        val initialReleases = ReleaseNotes.releasesForUpdate(
+            lastSeenVersionCode = AppVersionTracker.getLastSeenVersionCode(context),
+            currentVersionCode = 10
+        )
+        assertEquals(listOf(10), initialReleases.map { it.versionCode })
+
+        // After dismissing, v10 does not pop up again
+        AppVersionTracker.markVersionSeen(context, versionCode = 10)
+        assertFalse(AppVersionTracker.shouldShowWhatsNew(context, currentVersionCode = 10))
+
+        // Jumping from v7 -> v10 shows both v10 and v9
+        val skippedReleases = ReleaseNotes.releasesForUpdate(
+            lastSeenVersionCode = 7,
+            currentVersionCode = 10
+        )
+        assertEquals(listOf(10, 9), skippedReleases.map { it.versionCode })
+
+        // Bumping to v12 triggers What's New again
+        assertTrue(AppVersionTracker.shouldShowWhatsNew(context, currentVersionCode = 12))
+    }
+
+    @Test
+    fun `SettingsBackupCrypto encrypts with user key rejects wrong key and detects tampering`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sourceDb = Room.inMemoryDatabaseBuilder(context, LocalNodeDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val destDb = Room.inMemoryDatabaseBuilder(context, LocalNodeDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
+        val sourceVault = createTestVault()
+        val destVault = createTestVault()
+        val sourceRepo = LocalNodeRepository(
+            serverProfileDao = sourceDb.serverProfileDao(),
+            conversationDao = sourceDb.conversationDao(),
+            messageDao = sourceDb.messageDao(),
+            systemPromptDao = sourceDb.systemPromptDao(),
+            modelProfileDao = sourceDb.modelProfileDao(),
+            apiClient = LocalLlmApiClient(),
+            cryptoVault = sourceVault
+        )
+        val destRepo = LocalNodeRepository(
+            serverProfileDao = destDb.serverProfileDao(),
+            conversationDao = destDb.conversationDao(),
+            messageDao = destDb.messageDao(),
+            systemPromptDao = destDb.systemPromptDao(),
+            modelProfileDao = destDb.modelProfileDao(),
+            apiClient = LocalLlmApiClient(),
+            cryptoVault = destVault
+        )
+
+        try {
+            // Recovery key generator produces distinct, formatted keys
+            val key1 = SettingsBackupCrypto.generateRecoveryKey()
+            val key2 = SettingsBackupCrypto.generateRecoveryKey()
+            assertTrue(key1.startsWith("LN-"))
+            assertTrue(key1.length >= 27)
+            assertNotEquals(key1, key2)
+
+            // Seed source device with encrypted API key, named prompts, and per-node model profile
+            sourceRepo.ensureDefaultProfiles()
+            val srv = sourceRepo.allProfiles.first().first()
+            sourceRepo.saveProfile(
+                srv.copy(
+                    name = "Home Workstation",
+                    baseUrl = "http://192.168.1.50:1234/v1",
+                    apiKey = "sk-top-secret-workstation",
+                    defaultModel = "qwen-2.5-coder"
+                ),
+                activate = true
+            )
+            val promptId = sourceRepo.saveSystemPrompt(
+                SystemPromptEntity(name = "Strict Reviewer", content = "Find bugs first."),
+                setAsGlobalDefault = true
+            )
+            sourceRepo.upsertModelProfile(
+                serverProfileId = srv.id,
+                modelId = "qwen-2.5-coder",
+                systemPromptId = promptId,
+                customSystemPrompt = null,
+                temperature = 0.2f,
+                topP = 0.85f,
+                maxTokens = 4096
+            )
+
+            // Add a conversation with messages + reasoning trace to test optional encrypted chat backup
+            val convId = sourceRepo.createConversation(
+                profile = srv,
+                title = "Kernel Audit Session",
+                modelId = "qwen-2.5-coder",
+                overrideSystemPrompt = "Top-secret audit instructions."
+            )
+            sourceRepo.insertMessage(
+                MessageEntity(
+                    conversationId = convId,
+                    role = "user",
+                    content = "Check this memory barrier."
+                )
+            )
+            sourceRepo.insertMessage(
+                MessageEntity(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "Use acquire-release semantics here.",
+                    reasoningContent = "Private reasoning trace about memory ordering.",
+                    modelId = "qwen-2.5-coder",
+                    totalTokens = 42
+                )
+            )
+
+            // Export encrypted backup WITH chats (using 100k iterations for fast test execution)
+            val payload = sourceRepo.buildSettingsBackupPayload("12.0", includeChats = true)
+            val encryptedJson = SettingsBackupCrypto.encryptPayload(
+                payload = payload,
+                passphrase = key1,
+                iterations = 100_000
+            )
+
+            // Sensitive strings must NOT appear in plaintext inside exported file
+            assertFalse(encryptedJson.contains("sk-top-secret-workstation"))
+            assertFalse(encryptedJson.contains("Find bugs first."))
+            assertFalse(encryptedJson.contains("Top-secret audit instructions."))
+            assertFalse(encryptedJson.contains("Private reasoning trace"))
+
+            // Wrong key is rejected cleanly
+            val wrongKey = SettingsBackupCrypto.decryptPayload(encryptedJson, "wrong-key-12345")
+            assertTrue("Expected failure with wrong key", wrongKey is BackupDecryptResult.Failure)
+
+            // Tampering with authenticated header (AAD) is rejected
+            val tamperedHeader = encryptedJson.replace("100000", "100001")
+            val tamperedResult = SettingsBackupCrypto.decryptPayload(tamperedHeader, key1)
+            assertTrue("Expected failure on tampered AAD", tamperedResult is BackupDecryptResult.Failure)
+
+            // Decrypt with correct key and import into a fresh device DB (with its own Keystore key)
+            val decrypted = SettingsBackupCrypto.decryptPayload(encryptedJson, key1)
+            assertTrue("Expected decrypt success but got $decrypted", decrypted is BackupDecryptResult.Success)
+            val summary = destRepo.importSettingsBackup(
+                payload = (decrypted as BackupDecryptResult.Success).payload,
+                replaceExisting = true
+            )
+            assertEquals(2, summary.serversImported)
+            assertEquals(1, summary.promptsImported)
+            assertEquals(1, summary.modelProfilesImported)
+            assertEquals(1, summary.conversationsImported)
+
+            // Verify restored data decrypts properly AND is re-encrypted at rest in destination DB
+            val restoredServer = destRepo.allProfiles.first().first { it.name == "Home Workstation" }
+            assertEquals("sk-top-secret-workstation", restoredServer.apiKey)
+            val rawDestServer = destDb.serverProfileDao().observeAllProfiles().first()
+                .first { it.id == restoredServer.id }
+            assertTrue("Imported API key must be re-encrypted at rest", destVault.isEncrypted(rawDestServer.apiKey))
+
+            val restoredDefaults = destRepo.resolveEffectiveDefaults(restoredServer.id, "qwen-2.5-coder")
+            assertEquals("Find bugs first.", restoredDefaults.systemPrompt)
+            assertEquals(0.2f, restoredDefaults.temperature, 0.001f)
+            assertEquals(0.85f, restoredDefaults.topP, 0.001f)
+            assertEquals(4096, restoredDefaults.maxTokens)
+
+            // Verify restored conversation + messages + re-encrypted system prompt at rest
+            val restoredConv = destRepo.allConversations.first().first { it.title == "Kernel Audit Session" }
+            assertEquals("Top-secret audit instructions.", restoredConv.systemPrompt)
+            val rawDestConv = destDb.conversationDao().getConversationById(restoredConv.id)!!
+            assertTrue(
+                "Imported conversation system prompt must be re-encrypted at rest",
+                destVault.isEncrypted(rawDestConv.systemPrompt)
+            )
+            val restoredMessages = destRepo.getMessagesSnapshot(restoredConv.id)
+            assertEquals(2, restoredMessages.size)
+            assertEquals("Check this memory barrier.", restoredMessages[0].content)
+            assertEquals("Use acquire-release semantics here.", restoredMessages[1].content)
+            assertEquals("Private reasoning trace about memory ordering.", restoredMessages[1].reasoningContent)
+
+            // Merge import again should update without duplicating servers, prompts, or chats
+            val mergeSummary = destRepo.importSettingsBackup(
+                payload = decrypted.payload,
+                replaceExisting = false
+            )
+            assertEquals(2, mergeSummary.serversImported)
+            assertEquals(0, mergeSummary.conversationsImported)
+            assertEquals(2, destRepo.allProfiles.first().size)
+            assertEquals(1, destRepo.allSystemPrompts.first().size)
+            assertEquals(1, destRepo.allConversations.first().size)
+        } finally {
+            sourceDb.close()
+            destDb.close()
+        }
+    }
+
+    @Test
+    fun `chat exporter generates safe filenames and valid markdown and json`() {
+        val unsafeName = ChatExporter.suggestedFileName("../../etc/passwd? My Chat!", ChatExportFormat.MARKDOWN, 1700000000000L)
+        assertFalse("Filename must not contain path traversal", unsafeName.contains(".."))
+        assertFalse("Filename must not contain slashes", unsafeName.contains("/"))
+        assertTrue(unsafeName.endsWith(".md"))
+
+        val conversation = ConversationEntity(
+            id = 7L,
+            title = "RAG Tuning",
+            serverProfileId = 1L,
+            modelId = "llama-3.3-70b",
+            systemPrompt = "Be concise and cite sources.",
+            temperature = 0.4f,
+            topP = 0.9f,
+            maxTokens = 2048
+        )
+        val messages = listOf(
+            MessageEntity(
+                conversationId = 7L,
+                role = "user",
+                content = "How big should chunks be?",
+                imagePathsCsv = "/data/user/0/app/files/img1.jpg"
+            ),
+            MessageEntity(
+                conversationId = 7L,
+                role = "assistant",
+                content = "Start around 512 tokens with 10% overlap.",
+                reasoningContent = "Consider embedding model context window.",
+                modelId = "llama-3.3-70b",
+                latencyMs = 450L,
+                tokensPerSecond = 38.5f,
+                totalTokens = 96
+            )
+        )
+
+        val mdWithAll = ChatExporter.formatMarkdown(
+            conversation = conversation,
+            messages = messages,
+            serverName = "Studio LAN",
+            includeSystemPrompt = true,
+            includeReasoning = true
+        )
+        assertTrue(mdWithAll.contains("# RAG Tuning"))
+        assertTrue(mdWithAll.contains("Be concise and cite sources."))
+        assertTrue(mdWithAll.contains("Consider embedding model context window."))
+        assertTrue(mdWithAll.contains("[1 image attachment(s)]"))
+        assertFalse("Local device image path must not leak in export", mdWithAll.contains("/data/user/0/"))
+
+        val mdStripped = ChatExporter.formatMarkdown(
+            conversation = conversation,
+            messages = messages,
+            serverName = "Studio LAN",
+            includeSystemPrompt = false,
+            includeReasoning = false
+        )
+        assertFalse(mdStripped.contains("Be concise and cite sources."))
+        assertFalse(mdStripped.contains("Consider embedding model context window."))
+
+        val json = ChatExporter.formatJson(
+            conversation = conversation,
+            messages = messages,
+            serverName = "Studio LAN",
+            includeSystemPrompt = false,
+            includeReasoning = true
+        )
+        assertTrue(json.contains("\"format\": \"localnode-chat-export\""))
+        assertTrue(json.contains("\"image_attachment_count\": 1"))
+        assertTrue(json.contains("Consider embedding model context window."))
+        assertFalse(json.contains("Be concise and cite sources."))
+        assertFalse(json.contains("/data/user/0/"))
     }
 }

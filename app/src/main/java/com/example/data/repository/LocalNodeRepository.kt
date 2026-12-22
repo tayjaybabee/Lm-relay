@@ -16,7 +16,13 @@ import com.example.data.remote.ChatMessagePayload
 import com.example.data.remote.ConnectionDiagnosticResult
 import com.example.data.remote.LocalLlmApiClient
 import com.example.data.remote.StreamEvent
+import com.example.data.security.ConversationBackupItem
 import com.example.data.security.LocalCryptoVault
+import com.example.data.security.MessageBackupItem
+import com.example.data.security.ModelProfileBackupItem
+import com.example.data.security.ServerBackupItem
+import com.example.data.security.SettingsBackupPayload
+import com.example.data.security.SystemPromptBackupItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
@@ -24,6 +30,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+
+data class SettingsImportSummary(
+    val serversImported: Int,
+    val promptsImported: Int,
+    val modelProfilesImported: Int,
+    val conversationsImported: Int = 0
+)
 
 data class EffectiveModelDefaults(
     val systemPrompt: String,
@@ -430,4 +443,343 @@ class LocalNodeRepository(
             )
         )
     }.flowOn(Dispatchers.IO)
+
+    suspend fun buildSettingsBackupPayload(
+        appVersionName: String,
+        includeChats: Boolean = false
+    ): SettingsBackupPayload {
+        val servers = serverProfileDao.observeAllProfiles().first().map(::decryptProfile)
+        val prompts = systemPromptDao.observeAllPrompts().first().map(::decryptSystemPrompt)
+        val modelProfiles = modelProfileDao.observeAllModelProfiles().first().map(::decryptModelProfile)
+
+        val serverExportIds = servers.associate { it.id to "srv_${it.id}" }
+        val promptExportIds = prompts.associate { it.id to "prm_${it.id}" }
+
+        val exportedConversations = if (includeChats) {
+            val conversations = conversationDao.observeAllConversations().first().map(::decryptConversation)
+            conversations.map { conv ->
+                val messages = messageDao.getMessagesSnapshot(conv.id)
+                ConversationBackupItem(
+                    title = conv.title,
+                    serverExportId = serverExportIds[conv.serverProfileId],
+                    modelId = conv.modelId,
+                    systemPrompt = conv.systemPrompt,
+                    temperature = conv.temperature,
+                    topP = conv.topP,
+                    maxTokens = conv.maxTokens,
+                    createdAt = conv.createdAt,
+                    updatedAt = conv.updatedAt,
+                    messages = messages.map { msg ->
+                        MessageBackupItem(
+                            role = msg.role,
+                            content = msg.content,
+                            reasoningContent = msg.reasoningContent,
+                            modelId = msg.modelId,
+                            latencyMs = msg.latencyMs,
+                            tokensPerSecond = msg.tokensPerSecond,
+                            totalTokens = msg.totalTokens,
+                            isError = msg.isError,
+                            createdAt = msg.createdAt
+                        )
+                    }
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        return SettingsBackupPayload(
+            exportedAtEpochMs = System.currentTimeMillis(),
+            appVersionName = appVersionName,
+            servers = servers.map { server ->
+                ServerBackupItem(
+                    exportId = serverExportIds.getValue(server.id),
+                    name = server.name,
+                    backendType = server.backendType,
+                    baseUrl = server.baseUrl,
+                    apiKey = server.apiKey,
+                    defaultModel = server.defaultModel,
+                    isStreamingEnabled = server.isStreamingEnabled,
+                    timeoutSeconds = server.timeoutSeconds,
+                    isActive = server.isActive,
+                    cachedModels = server.cachedModels
+                )
+            },
+            systemPrompts = prompts.map { prompt ->
+                SystemPromptBackupItem(
+                    exportId = promptExportIds.getValue(prompt.id),
+                    name = prompt.name,
+                    content = prompt.content,
+                    isGlobalDefault = prompt.isGlobalDefault
+                )
+            },
+            modelProfiles = modelProfiles.mapNotNull { mp ->
+                val srvKey = serverExportIds[mp.serverProfileId] ?: return@mapNotNull null
+                ModelProfileBackupItem(
+                    serverExportId = srvKey,
+                    modelId = mp.modelId,
+                    systemPromptExportId = mp.systemPromptId?.let { promptExportIds[it] },
+                    customSystemPrompt = mp.customSystemPrompt,
+                    temperature = mp.temperature,
+                    topP = mp.topP,
+                    maxTokens = mp.maxTokens
+                )
+            },
+            conversations = exportedConversations
+        )
+    }
+
+    suspend fun importSettingsBackup(
+        payload: SettingsBackupPayload,
+        replaceExisting: Boolean
+    ): SettingsImportSummary {
+        val validServers = payload.servers
+            .take(MAX_IMPORT_SERVERS)
+            .filter { it.name.isNotBlank() && it.baseUrl.isNotBlank() }
+        val validPrompts = payload.systemPrompts
+            .take(MAX_IMPORT_PROMPTS)
+            .filter { it.name.isNotBlank() }
+        val validModelProfiles = payload.modelProfiles
+            .take(MAX_IMPORT_MODEL_PROFILES)
+            .filter { it.serverExportId.isNotBlank() && it.modelId.isNotBlank() }
+        val validConversations = payload.conversations
+            .take(MAX_IMPORT_CONVERSATIONS)
+            .filter { it.title.isNotBlank() || it.messages.isNotEmpty() }
+
+        if (validServers.isEmpty() &&
+            validPrompts.isEmpty() &&
+            validModelProfiles.isEmpty() &&
+            validConversations.isEmpty()
+        ) {
+            return SettingsImportSummary(0, 0, 0, 0)
+        }
+
+        if (replaceExisting) {
+            modelProfileDao.deleteAllModelProfiles()
+            if (validPrompts.isNotEmpty()) {
+                systemPromptDao.deleteAllPrompts()
+            }
+            if (validServers.isNotEmpty()) {
+                serverProfileDao.deleteAllProfiles()
+            }
+            if (validConversations.isNotEmpty()) {
+                conversationDao.deleteAllConversations()
+            }
+        }
+
+        val existingPromptsByName = systemPromptDao.observeAllPrompts().first()
+            .associateBy { it.name.trim().lowercase() }
+            .toMutableMap()
+        val promptExportToDbId = mutableMapOf<String, Long>()
+        var importedGlobalDefaultId: Long? = null
+        var promptsImported = 0
+
+        validPrompts.forEach { item ->
+            val cleanName = item.name.trim()
+            val cleanContent = item.content.trim()
+            val match = if (!replaceExisting) existingPromptsByName[cleanName.lowercase()] else null
+            val savedId = if (match != null) {
+                systemPromptDao.updatePrompt(
+                    encryptSystemPrompt(
+                        match.copy(
+                            name = cleanName,
+                            content = cleanContent,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                )
+                match.id
+            } else {
+                systemPromptDao.insertPrompt(
+                    encryptSystemPrompt(
+                        SystemPromptEntity(
+                            name = cleanName,
+                            content = cleanContent,
+                            isGlobalDefault = false,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                )
+            }
+            promptExportToDbId[item.exportId] = savedId
+            if (item.isGlobalDefault) {
+                importedGlobalDefaultId = savedId
+            }
+            promptsImported++
+        }
+        importedGlobalDefaultId?.let { systemPromptDao.setGlobalDefault(it) }
+
+        val existingServers = serverProfileDao.observeAllProfiles().first()
+        val serverExportToDbId = mutableMapOf<String, Long>()
+        var importedActiveServerId: Long? = null
+        var firstImportedServerId: Long? = null
+        var serversImported = 0
+
+        validServers.forEach { item ->
+            val cleanName = item.name.trim()
+            val normalizedUrl = apiClient.normalizeBaseUrl(item.baseUrl) ?: item.baseUrl.trim()
+            val safeBackend = runCatching { BackendType.valueOf(item.backendType).name }
+                .getOrDefault(BackendType.CUSTOM.name)
+            val safeTimeout = item.timeoutSeconds.coerceIn(10, 600)
+            val cachedCsv = item.cachedModels
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString("\n")
+
+            val match = if (!replaceExisting) {
+                existingServers.firstOrNull {
+                    it.baseUrl.equals(normalizedUrl, ignoreCase = true) &&
+                        it.name.equals(cleanName, ignoreCase = true)
+                } ?: existingServers.firstOrNull {
+                    it.baseUrl.equals(normalizedUrl, ignoreCase = true)
+                }
+            } else null
+
+            val savedId = if (match != null) {
+                serverProfileDao.updateProfile(
+                    encryptProfile(
+                        match.copy(
+                            name = cleanName,
+                            backendType = safeBackend,
+                            baseUrl = normalizedUrl,
+                            apiKey = item.apiKey.trim(),
+                            defaultModel = item.defaultModel.trim(),
+                            isStreamingEnabled = item.isStreamingEnabled,
+                            timeoutSeconds = safeTimeout,
+                            cachedModelsCsv = cachedCsv.ifBlank { match.cachedModelsCsv },
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                )
+                match.id
+            } else {
+                serverProfileDao.insertProfile(
+                    encryptProfile(
+                        ServerProfileEntity(
+                            name = cleanName,
+                            backendType = safeBackend,
+                            baseUrl = normalizedUrl,
+                            apiKey = item.apiKey.trim(),
+                            defaultModel = item.defaultModel.trim(),
+                            isStreamingEnabled = item.isStreamingEnabled,
+                            timeoutSeconds = safeTimeout,
+                            isActive = false,
+                            cachedModelsCsv = cachedCsv,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                )
+            }
+            serverExportToDbId[item.exportId] = savedId
+            if (firstImportedServerId == null) firstImportedServerId = savedId
+            if (item.isActive) importedActiveServerId = savedId
+            serversImported++
+        }
+
+        val activeTarget = importedActiveServerId ?: if (replaceExisting) firstImportedServerId else null
+        if (activeTarget != null) {
+            serverProfileDao.activateProfile(activeTarget)
+        } else if (serverProfileDao.observeActiveProfile().first() == null) {
+            firstImportedServerId?.let { serverProfileDao.activateProfile(it) }
+        }
+
+        var modelProfilesImported = 0
+        validModelProfiles.forEach { item ->
+            val mappedServerId = serverExportToDbId[item.serverExportId] ?: return@forEach
+            val mappedPromptId = item.systemPromptExportId?.let { promptExportToDbId[it] }
+            val cleanModelId = item.modelId.trim()
+            if (cleanModelId.isEmpty()) return@forEach
+
+            upsertModelProfile(
+                serverProfileId = mappedServerId,
+                modelId = cleanModelId,
+                systemPromptId = mappedPromptId,
+                customSystemPrompt = if (mappedPromptId != null) null else item.customSystemPrompt,
+                temperature = item.temperature.coerceIn(0f, 2f),
+                topP = item.topP.coerceIn(0.05f, 1f),
+                maxTokens = item.maxTokens.coerceIn(128, 32768)
+            )
+            modelProfilesImported++
+        }
+
+        var conversationsImported = 0
+        if (validConversations.isNotEmpty()) {
+            val fallbackServerId = serverProfileDao.observeActiveProfile().first()?.id
+                ?: firstImportedServerId
+                ?: serverProfileDao.observeAllProfiles().first().firstOrNull()?.id
+                ?: 0L
+            val existingConvKeys = if (!replaceExisting) {
+                conversationDao.observeAllConversations().first()
+                    .map { it.title.trim() to it.createdAt }
+                    .toMutableSet()
+            } else {
+                mutableSetOf()
+            }
+
+            validConversations.forEach { convItem ->
+                val cleanTitle = convItem.title.trim().ifBlank { "Imported Session" }
+                val createdAt = if (convItem.createdAt > 0L) convItem.createdAt else System.currentTimeMillis()
+                val updatedAt = if (convItem.updatedAt > 0L) convItem.updatedAt else createdAt
+                val dedupeKey = cleanTitle to createdAt
+                if (!replaceExisting && existingConvKeys.contains(dedupeKey)) {
+                    return@forEach
+                }
+
+                val mappedServerId = convItem.serverExportId?.let { serverExportToDbId[it] } ?: fallbackServerId
+                val newConvId = conversationDao.insertConversation(
+                    encryptConversation(
+                        ConversationEntity(
+                            title = cleanTitle,
+                            serverProfileId = mappedServerId,
+                            modelId = convItem.modelId.trim(),
+                            systemPrompt = convItem.systemPrompt.trim(),
+                            temperature = convItem.temperature.coerceIn(0f, 2f),
+                            topP = convItem.topP.coerceIn(0.05f, 1f),
+                            maxTokens = convItem.maxTokens.coerceIn(128, 32768),
+                            createdAt = createdAt,
+                            updatedAt = updatedAt
+                        )
+                    )
+                )
+                convItem.messages.take(MAX_IMPORT_MESSAGES_PER_CHAT).forEach { msgItem ->
+                    val safeRole = when (msgItem.role.trim().lowercase()) {
+                        "user", "assistant", "system" -> msgItem.role.trim().lowercase()
+                        else -> "assistant"
+                    }
+                    messageDao.insertMessage(
+                        MessageEntity(
+                            conversationId = newConvId,
+                            role = safeRole,
+                            content = msgItem.content,
+                            reasoningContent = msgItem.reasoningContent,
+                            modelId = msgItem.modelId.trim(),
+                            latencyMs = msgItem.latencyMs,
+                            tokensPerSecond = msgItem.tokensPerSecond,
+                            totalTokens = msgItem.totalTokens,
+                            isError = msgItem.isError,
+                            createdAt = if (msgItem.createdAt > 0L) msgItem.createdAt else createdAt
+                        )
+                    )
+                }
+                existingConvKeys.add(dedupeKey)
+                conversationsImported++
+            }
+        }
+
+        return SettingsImportSummary(
+            serversImported = serversImported,
+            promptsImported = promptsImported,
+            modelProfilesImported = modelProfilesImported,
+            conversationsImported = conversationsImported
+        )
+    }
+
+    companion object {
+        private const val MAX_IMPORT_SERVERS = 200
+        private const val MAX_IMPORT_PROMPTS = 500
+        private const val MAX_IMPORT_MODEL_PROFILES = 1000
+        private const val MAX_IMPORT_CONVERSATIONS = 500
+        private const val MAX_IMPORT_MESSAGES_PER_CHAT = 2000
+    }
 }

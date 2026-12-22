@@ -43,6 +43,9 @@ interface ServerProfileDao {
         clearActiveFlags()
         setActiveById(id)
     }
+
+    @Query("DELETE FROM server_profiles")
+    suspend fun deleteAllProfiles()
 }
 
 @Dao
@@ -64,6 +67,9 @@ interface ConversationDao {
 
     @Query("DELETE FROM conversations WHERE id = :id")
     suspend fun deleteConversationById(id: Long)
+
+    @Query("DELETE FROM conversations")
+    suspend fun deleteAllConversations()
 }
 
 @Dao
@@ -121,6 +127,9 @@ interface SystemPromptDao {
         clearGlobalDefaultFlags()
         setGlobalDefaultById(id)
     }
+
+    @Query("DELETE FROM system_prompts")
+    suspend fun deleteAllPrompts()
 }
 
 @Dao
@@ -139,4 +148,7 @@ interface ModelProfileDao {
 
     @Query("DELETE FROM model_profiles WHERE serverProfileId = :serverProfileId AND modelId = :modelId")
     suspend fun deleteModelProfile(serverProfileId: Long, modelId: String)
+
+    @Query("DELETE FROM model_profiles")
+    suspend fun deleteAllModelProfiles()
 }

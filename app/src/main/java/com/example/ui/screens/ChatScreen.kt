@@ -5,10 +5,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -43,6 +48,8 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Memory
@@ -83,15 +90,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.mimeTypes
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -110,6 +127,7 @@ import com.example.ui.components.FullScreenImagePreviewDialog
 import com.example.ui.components.LocalNetworkPermissionBanner
 import com.example.ui.components.PendingImageAttachmentStrip
 import com.example.ui.components.StreamingAssistantMessageCard
+import com.example.ui.desktop.ChromeOsSupport
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.RoseOffline
 import kotlinx.coroutines.launch
@@ -143,6 +161,7 @@ private val QUICK_PROMPTS = listOf(
     )
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     uiState: LocalNodeUiState,
@@ -153,21 +172,63 @@ fun ChatScreen(
     onOpenServers: () -> Unit,
     onOpenParameters: () -> Unit,
     onOpenModelPicker: () -> Unit,
+    onExportChat: () -> Unit = {},
+    onOpenAbout: () -> Unit = {},
     onToggleTheme: () -> Unit,
     onSelectConversation: (Long) -> Unit,
     onNewChat: () -> Unit,
     onDeleteConversation: (Long) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onDraftChange: (String) -> Unit,
-    onAttachImages: (List<Uri>) -> Unit,
+    onAttachImages: (List<Uri>, (() -> Unit)?) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSendPrompt: (String?) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerate: () -> Unit,
     onPingActiveServer: () -> Unit
 ) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isDesktopInput = remember(context, configuration) {
+        ChromeOsSupport.isChromeOsOrDesktop(context) ||
+            ChromeOsSupport.hasPhysicalKeyboard(configuration)
+    }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val currentOnAttachImages by rememberUpdatedState(onAttachImages)
+    var isDraggingImageOver by remember { mutableStateOf(false) }
+
+    val imageDropTarget = remember(context) {
+        object : DragAndDropTarget {
+            override fun onEntered(event: DragAndDropEvent) {
+                isDraggingImageOver = true
+            }
+
+            override fun onExited(event: DragAndDropEvent) {
+                isDraggingImageOver = false
+            }
+
+            override fun onEnded(event: DragAndDropEvent) {
+                isDraggingImageOver = false
+            }
+
+            override fun onDrop(event: DragAndDropEvent): Boolean {
+                isDraggingImageOver = false
+                val androidEvent = event.toAndroidDragEvent()
+                val clipData = androidEvent.clipData ?: return false
+                val uris = (0 until clipData.itemCount).mapNotNull { index ->
+                    clipData.getItemAt(index).uri
+                }
+                if (uris.isEmpty()) return false
+                val permission = ChromeOsSupport.findActivity(context)
+                    ?.requestDragAndDropPermissions(androidEvent)
+                currentOnAttachImages(uris) {
+                    permission?.release()
+                }
+                return true
+            }
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(
@@ -175,7 +236,7 @@ fun ChatScreen(
         ),
         onResult = { uris ->
             if (uris.isNotEmpty()) {
-                onAttachImages(uris)
+                onAttachImages(uris, null)
             }
         }
     )
@@ -186,96 +247,155 @@ fun ChatScreen(
         )
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isExpandedLayout = maxWidth >= 840.dp
-
-        val drawerContent: @Composable () -> Unit = {
-            ConversationDrawerContent(
-                conversations = uiState.filteredConversations,
-                activeConversationId = uiState.currentConversation?.id,
-                activeProfile = uiState.activeProfile,
-                searchQuery = uiState.drawerSearchQuery,
-                isDarkTheme = uiState.isDarkTheme,
-                onSearchQueryChange = onSearchQueryChange,
-                onNewChat = {
-                    onNewChat()
-                    if (!isExpandedLayout) scope.launch { drawerState.close() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .dragAndDropTarget(
+                shouldStartDragAndDrop = { event ->
+                    event.mimeTypes().any { it.startsWith("image/") }
                 },
-                onSelectConversation = { id ->
-                    onSelectConversation(id)
-                    if (!isExpandedLayout) scope.launch { drawerState.close() }
-                },
-                onDeleteConversation = onDeleteConversation,
-                onOpenServers = {
-                    if (!isExpandedLayout) scope.launch { drawerState.close() }
-                    onOpenServers()
-                },
-                onToggleTheme = onToggleTheme
+                target = imageDropTarget
             )
-        }
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isExpandedLayout = maxWidth >= 840.dp
 
-        if (isExpandedLayout) {
-            PermanentNavigationDrawer(
-                drawerContent = {
-                    PermanentDrawerSheet(
-                        modifier = Modifier.width(304.dp),
-                        drawerContainerColor = MaterialTheme.colorScheme.surface
-                    ) {
-                        drawerContent()
-                    }
-                }
-            ) {
-                ChatScaffoldBody(
-                    uiState = uiState,
-                    snackbarHostState = snackbarHostState,
-                    showLocalNetworkPermissionBanner = showLocalNetworkPermissionBanner,
-                    onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
-                    onOpenAppSettings = onOpenAppSettings,
-                    showDrawerToggle = false,
-                    onOpenDrawer = {},
-                    onOpenServers = onOpenServers,
-                    onOpenParameters = onOpenParameters,
-                    onOpenModelPicker = onOpenModelPicker,
-                    onDraftChange = onDraftChange,
-                    onPickImages = launchImagePicker,
-                    onRemoveAttachment = onRemoveAttachment,
-                    onSendPrompt = onSendPrompt,
-                    onStopGeneration = onStopGeneration,
-                    onRegenerate = onRegenerate,
-                    onPingActiveServer = onPingActiveServer
+            val drawerContent: @Composable () -> Unit = {
+                ConversationDrawerContent(
+                    conversations = uiState.filteredConversations,
+                    activeConversationId = uiState.currentConversation?.id,
+                    activeProfile = uiState.activeProfile,
+                    searchQuery = uiState.drawerSearchQuery,
+                    isDarkTheme = uiState.isDarkTheme,
+                    onSearchQueryChange = onSearchQueryChange,
+                    onNewChat = {
+                        onNewChat()
+                        if (!isExpandedLayout) scope.launch { drawerState.close() }
+                    },
+                    onSelectConversation = { id ->
+                        onSelectConversation(id)
+                        if (!isExpandedLayout) scope.launch { drawerState.close() }
+                    },
+                    onDeleteConversation = onDeleteConversation,
+                    onOpenServers = {
+                        if (!isExpandedLayout) scope.launch { drawerState.close() }
+                        onOpenServers()
+                    },
+                    onOpenAbout = {
+                        if (!isExpandedLayout) scope.launch { drawerState.close() }
+                        onOpenAbout()
+                    },
+                    onToggleTheme = onToggleTheme
                 )
             }
-        } else {
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                drawerContent = {
-                    ModalDrawerSheet(
-                        modifier = Modifier.widthIn(max = 316.dp),
-                        drawerContainerColor = MaterialTheme.colorScheme.surface
+
+            if (isExpandedLayout) {
+                PermanentNavigationDrawer(
+                    drawerContent = {
+                        PermanentDrawerSheet(
+                            modifier = Modifier.width(304.dp),
+                            drawerContainerColor = MaterialTheme.colorScheme.surface
+                        ) {
+                            drawerContent()
+                        }
+                    }
+                ) {
+                    ChatScaffoldBody(
+                        uiState = uiState,
+                        snackbarHostState = snackbarHostState,
+                        isDesktopInput = isDesktopInput,
+                        showLocalNetworkPermissionBanner = showLocalNetworkPermissionBanner,
+                        onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                        onOpenAppSettings = onOpenAppSettings,
+                        showDrawerToggle = false,
+                        onOpenDrawer = {},
+                        onOpenServers = onOpenServers,
+                        onOpenParameters = onOpenParameters,
+                        onOpenModelPicker = onOpenModelPicker,
+                        onExportChat = onExportChat,
+                        onDraftChange = onDraftChange,
+                        onPickImages = launchImagePicker,
+                        onRemoveAttachment = onRemoveAttachment,
+                        onSendPrompt = onSendPrompt,
+                        onStopGeneration = onStopGeneration,
+                        onRegenerate = onRegenerate,
+                        onPingActiveServer = onPingActiveServer
+                    )
+                }
+            } else {
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    drawerContent = {
+                        ModalDrawerSheet(
+                            modifier = Modifier.widthIn(max = 316.dp),
+                            drawerContainerColor = MaterialTheme.colorScheme.surface
+                        ) {
+                            drawerContent()
+                        }
+                    }
+                ) {
+                    ChatScaffoldBody(
+                        uiState = uiState,
+                        snackbarHostState = snackbarHostState,
+                        isDesktopInput = isDesktopInput,
+                        showLocalNetworkPermissionBanner = showLocalNetworkPermissionBanner,
+                        onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                        onOpenAppSettings = onOpenAppSettings,
+                        showDrawerToggle = true,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onOpenServers = onOpenServers,
+                        onOpenParameters = onOpenParameters,
+                        onOpenModelPicker = onOpenModelPicker,
+                        onExportChat = onExportChat,
+                        onDraftChange = onDraftChange,
+                        onPickImages = launchImagePicker,
+                        onRemoveAttachment = onRemoveAttachment,
+                        onSendPrompt = onSendPrompt,
+                        onStopGeneration = onStopGeneration,
+                        onRegenerate = onRegenerate,
+                        onPingActiveServer = onPingActiveServer
+                    )
+                }
+            }
+        }
+
+        if (isDraggingImageOver) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f))
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
+                    shadowElevation = 8.dp
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 32.dp, vertical = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        drawerContent()
+                        Icon(
+                            imageVector = Icons.Rounded.AddPhotoAlternate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.drop_images_overlay_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.drop_images_overlay_subtitle),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
-            ) {
-                ChatScaffoldBody(
-                    uiState = uiState,
-                    snackbarHostState = snackbarHostState,
-                    showLocalNetworkPermissionBanner = showLocalNetworkPermissionBanner,
-                    onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
-                    onOpenAppSettings = onOpenAppSettings,
-                    showDrawerToggle = true,
-                    onOpenDrawer = { scope.launch { drawerState.open() } },
-                    onOpenServers = onOpenServers,
-                    onOpenParameters = onOpenParameters,
-                    onOpenModelPicker = onOpenModelPicker,
-                    onDraftChange = onDraftChange,
-                    onPickImages = launchImagePicker,
-                    onRemoveAttachment = onRemoveAttachment,
-                    onSendPrompt = onSendPrompt,
-                    onStopGeneration = onStopGeneration,
-                    onRegenerate = onRegenerate,
-                    onPingActiveServer = onPingActiveServer
-                )
             }
         }
     }
@@ -286,6 +406,7 @@ fun ChatScreen(
 private fun ChatScaffoldBody(
     uiState: LocalNodeUiState,
     snackbarHostState: SnackbarHostState,
+    isDesktopInput: Boolean,
     showLocalNetworkPermissionBanner: Boolean,
     onRequestLocalNetworkPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
@@ -294,6 +415,7 @@ private fun ChatScaffoldBody(
     onOpenServers: () -> Unit,
     onOpenParameters: () -> Unit,
     onOpenModelPicker: () -> Unit,
+    onExportChat: () -> Unit,
     onDraftChange: (String) -> Unit,
     onPickImages: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -352,6 +474,18 @@ private fun ChatScaffoldBody(
                     )
                 },
                 actions = {
+                    if (uiState.currentConversation != null && uiState.messages.isNotEmpty()) {
+                        IconButton(
+                            onClick = onExportChat,
+                            enabled = !uiState.streaming.isGenerating,
+                            modifier = Modifier.testTag("export_chat_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = stringResource(R.string.action_export_chat)
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onOpenParameters,
                         modifier = Modifier.testTag("open_parameters_button")
@@ -470,17 +604,18 @@ private fun ChatScaffoldBody(
             }
 
             // Bottom Composer Dock
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding(),
-                contentAlignment = Alignment.Center
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 PromptComposerDock(
                     draft = uiState.draftInput,
                     pendingAttachments = uiState.pendingAttachments,
                     isImportingImages = uiState.isImportingImages,
                     isGenerating = uiState.streaming.isGenerating,
+                    isDesktopInput = isDesktopInput,
                     backendName = backendType.displayName,
                     isStreamingEnabled = activeProfile?.isStreamingEnabled ?: true,
                     onDraftChange = onDraftChange,
@@ -492,8 +627,25 @@ private fun ChatScaffoldBody(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 820.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .padding(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = 10.dp,
+                            bottom = if (isDesktopInput) 4.dp else 10.dp
+                        )
                 )
+                if (isDesktopInput) {
+                    Text(
+                        text = stringResource(R.string.desktop_composer_hint),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(horizontal = 18.dp, vertical = 4.dp)
+                            .testTag("desktop_keyboard_hint")
+                    )
+                }
             }
         }
     }
@@ -525,7 +677,9 @@ private fun ModelHeaderPill(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.testTag("model_picker_pill")
+        modifier = Modifier
+            .pointerHoverIcon(PointerIcon.Hand)
+            .testTag("model_picker_pill")
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -781,13 +935,28 @@ private fun EmptyChatDashboard(
         }
 
         itemsIndexed(QUICK_PROMPTS) { idx, item ->
+            val promptHoverSource = remember { MutableInteractionSource() }
+            val isPromptHovered by promptHoverSource.collectIsHoveredAsState()
             Surface(
                 onClick = { onPromptSelected(item.prompt) },
                 shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = if (isPromptHovered) {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainer
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isPromptHovered) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .hoverable(promptHoverSource)
+                    .pointerHoverIcon(PointerIcon.Hand)
                     .testTag("quick_prompt_$idx")
             ) {
                 Row(
@@ -833,6 +1002,7 @@ private fun PromptComposerDock(
     pendingAttachments: List<PendingImageAttachment>,
     isImportingImages: Boolean,
     isGenerating: Boolean,
+    isDesktopInput: Boolean,
     backendName: String,
     isStreamingEnabled: Boolean,
     onDraftChange: (String) -> Unit,
@@ -847,6 +1017,7 @@ private fun PromptComposerDock(
     val canAttachMore = !isGenerating &&
         !isImportingImages &&
         pendingAttachments.size < LocalNodeViewModel.MAX_ATTACHMENTS
+    val canSendPrompt = !isGenerating && (draft.isNotBlank() || hasAttachments) && !isImportingImages
 
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -954,6 +1125,16 @@ private fun PromptComposerDock(
                     ),
                     modifier = Modifier
                         .weight(1f)
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (ChromeOsSupport.shouldSendOnEnterKey(keyEvent, isDesktopInput)) {
+                                if (canSendPrompt) {
+                                    onSend()
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         .testTag("prompt_input")
                 )
 
@@ -1031,6 +1212,7 @@ private fun ConversationDrawerContent(
     onSelectConversation: (Long) -> Unit,
     onDeleteConversation: (Long) -> Unit,
     onOpenServers: () -> Unit,
+    onOpenAbout: () -> Unit,
     onToggleTheme: () -> Unit
 ) {
     Column(
@@ -1049,7 +1231,8 @@ private fun ConversationDrawerContent(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 Box(
                     modifier = Modifier
@@ -1079,15 +1262,27 @@ private fun ConversationDrawerContent(
                 }
             }
 
-            IconButton(
-                onClick = onToggleTheme,
-                modifier = Modifier.testTag("toggle_theme_button")
-            ) {
-                Icon(
-                    imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                    contentDescription = if (isDarkTheme) "Switch to light theme" else "Switch to dark theme",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onOpenAbout,
+                    modifier = Modifier.testTag("drawer_about_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = stringResource(R.string.action_about),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onToggleTheme,
+                    modifier = Modifier.testTag("toggle_theme_button")
+                ) {
+                    Icon(
+                        imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                        contentDescription = if (isDarkTheme) "Switch to light theme" else "Switch to dark theme",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -1157,12 +1352,14 @@ private fun ConversationDrawerContent(
             } else {
                 itemsIndexed(conversations, key = { _, item -> item.id }) { _, conv ->
                     val isSelected = conv.id == activeConversationId
+                    val itemHoverSource = remember { MutableInteractionSource() }
+                    val isItemHovered by itemHoverSource.collectIsHoveredAsState()
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                        } else {
-                            Color.Transparent
+                        color = when {
+                            isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            isItemHovered -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            else -> Color.Transparent
                         },
                         border = if (isSelected) {
                             BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
@@ -1172,6 +1369,8 @@ private fun ConversationDrawerContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
+                            .hoverable(itemHoverSource)
+                            .pointerHoverIcon(PointerIcon.Hand)
                             .clickable { onSelectConversation(conv.id) }
                             .testTag("conversation_item_${conv.id}")
                     ) {
@@ -1226,6 +1425,7 @@ private fun ConversationDrawerContent(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
                 .fillMaxWidth()
+                .pointerHoverIcon(PointerIcon.Hand)
                 .testTag("drawer_servers_footer")
         ) {
             Row(

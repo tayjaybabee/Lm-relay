@@ -32,12 +32,16 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -97,6 +101,8 @@ fun ServersScreen(
     onRequestLocalNetworkPermission: () -> Unit = {},
     onOpenAppSettings: () -> Unit = {},
     onOpenSystemPrompts: () -> Unit = {},
+    onOpenBackup: (com.example.ui.components.BackupDialogTab) -> Unit = {},
+    onOpenAbout: () -> Unit = {},
     onEditModelProfile: (serverProfileId: Long, modelId: String) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onActivateProfile: (ServerProfileEntity) -> Unit,
@@ -161,6 +167,26 @@ fun ServersScreen(
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
+                    IconButton(
+                        onClick = { onOpenBackup(com.example.ui.components.BackupDialogTab.EXPORT) },
+                        modifier = Modifier.testTag("open_backup_from_servers_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = androidx.compose.ui.res.stringResource(com.example.R.string.action_backup_restore),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenAbout,
+                        modifier = Modifier.testTag("open_about_from_servers_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = androidx.compose.ui.res.stringResource(com.example.R.string.action_about),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
@@ -207,6 +233,13 @@ fun ServersScreen(
 
                 item {
                     NetworkTipsBanner()
+                }
+
+                item(key = "encrypted_backup_banner") {
+                    EncryptedBackupBanner(
+                        onExportClick = { onOpenBackup(com.example.ui.components.BackupDialogTab.EXPORT) },
+                        onImportClick = { onOpenBackup(com.example.ui.components.BackupDialogTab.IMPORT) }
+                    )
                 }
 
                 items(profiles, key = { it.id }) { profile ->
@@ -285,10 +318,96 @@ private fun NetworkTipsBanner() {
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Use your host's LAN IP (e.g. http://192.168.1.25:1234/v1 for LM Studio or :7903/v1 for BionicGPT) on physical devices, or 10.0.2.2 when running inside an Android emulator.",
+                    text = androidx.compose.ui.res.stringResource(com.example.R.string.desktop_network_tip),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EncryptedBackupBanner(
+    onExportClick: () -> Unit,
+    onImportClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("servers_backup_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = androidx.compose.ui.res.stringResource(com.example.R.string.backup_dialog_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = androidx.compose.ui.res.stringResource(com.example.R.string.backup_dialog_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onExportClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("servers_export_backup_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Upload,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(androidx.compose.ui.res.stringResource(com.example.R.string.action_export))
+                }
+                OutlinedButton(
+                    onClick = onImportClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("servers_import_backup_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(androidx.compose.ui.res.stringResource(com.example.R.string.action_import))
+                }
             }
         }
     }
