@@ -23,6 +23,7 @@ import com.example.data.repository.LocalNodeRepository
 import com.example.data.security.BackupDecryptResult
 import com.example.data.security.ConversationBackupItem
 import com.example.data.security.LocalCryptoVault
+import com.example.data.security.MessageBackupItem
 import com.example.data.security.ModelProfileBackupItem
 import com.example.data.security.ServerBackupItem
 import com.example.data.security.SettingsBackupCrypto
@@ -594,14 +595,24 @@ class ExampleRobolectricTest {
                 val chats = db.conversationDao().observeAllConversations().first()
                 val messages = db.messageDao().getMessagesSnapshot(chatId)
                 db.openHelper.writableDatabase.execSQL(
-                    "CREATE TRIGGER fail_prompt BEFORE INSERT ON system_prompts WHEN NEW.name = 'Fail' BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+                    "CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'test failure'); END"
                 )
                 val payload = SettingsBackupPayload(
                     exportedAtEpochMs = 0,
                     appVersionName = "test",
-                    systemPrompts = listOf(
-                        SystemPromptBackupItem(exportId = "first", name = "First", content = "First"),
-                        SystemPromptBackupItem(exportId = "fail", name = "Fail", content = "Fail")
+                    servers = listOf(
+                        ServerBackupItem(exportId = "server", name = "New", backendType = "CUSTOM", baseUrl = "http://localhost:1234", isActive = true)
+                    ),
+                    systemPrompts = listOf(SystemPromptBackupItem(exportId = "prompt", name = "New", content = "New")),
+                    modelProfiles = listOf(
+                        ModelProfileBackupItem(serverExportId = "server", modelId = "new", systemPromptExportId = "prompt")
+                    ),
+                    conversations = listOf(
+                        ConversationBackupItem(
+                            title = "New",
+                            serverExportId = "server",
+                            messages = listOf(MessageBackupItem(role = "user", content = "New"))
+                        )
                     )
                 )
 

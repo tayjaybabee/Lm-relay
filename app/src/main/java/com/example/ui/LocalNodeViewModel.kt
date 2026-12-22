@@ -987,12 +987,16 @@ class LocalNodeViewModel(application: Application) : AndroidViewModel(applicatio
                                 payload = decrypted.payload,
                                 replaceExisting = replaceExisting
                             )
-                            if (!replaceExisting && summary.serversImported == 0 &&
+                            if (summary.serversImported == 0 &&
                                 summary.promptsImported == 0 &&
                                 summary.modelProfilesImported == 0 &&
                                 summary.conversationsImported == 0
                             ) {
-                                false to "Backup decrypted, but contained no servers, prompts, profiles, or chats."
+                                if (replaceExisting) {
+                                    true to "Replaced settings and cleared all servers, prompts, profiles, and chats."
+                                } else {
+                                    false to "Backup decrypted, but contained no servers, prompts, profiles, or chats."
+                                }
                             } else {
                                 val parts = buildList {
                                     add("${summary.serversImported} server(s)")
